@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Termux Connector</string>
+    <string name="module_description">In-App Socket Bridge (\0eso_conn_pkg) for View/WebView Control, Network Sniffing, Anti-Obscured, and Gboard IME Spoof.</string>
+</resources>

@@ -1,0 +1,852 @@
+package com.eso.termuxconnector;
+
+import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.net.LocalServerSocket;
+import android.net.LocalSocket;
+import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.util.Log;
+import android.view.KeyCharacterMap;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewParent;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.webkit.CookieManager;
+import android.webkit.WebView;
+import android.widget.EditText;
+import android.widget.TextView;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
+import java.io.PrintWriter;
+import java.lang.ref.WeakReference;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+public final class SocketBridgeServer {
+
+    private static final String TAG = "TermuxConnector";
+    private static final int MAX_NET_LOGS = 50;
+    private static final List<JSONObject> NET_RING =
+            Collections.synchronizedList(new LinkedList<>());
+    private static final AtomicBoolean STARTED = new AtomicBoolean(false);
+    private static volatile WeakReference<Activity> sTopActivity = new WeakReference<>(null);
+    private static volatile String sPkgName = "";
+
+    private SocketBridgeServer() {}
+
+    public static void setTopActivity(Activity act) {
+        if (act != null) {
+            sTopActivity = new WeakReference<>(act);
+        }
+    }
+
+    public static void clearTopActivity(Activity act) {
+        Activity cur = sTopActivity.get();
+        if (cur == act) {
+            sTopActivity = new WeakReference<>(null);
+        }
+    }
+
+    public static void addNetLog(String method, String url, JSONObject headers, String note) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("ts", System.currentTimeMillis());
+            obj.put("method", method);
+            obj.put("url", url);
+            if (headers != null && headers.length() > 0) {
+                obj.put("headers", headers);
+            }
+            if (note != null && !note.isEmpty()) {
+                obj.put("note", note);
+            }
+            synchronized (NET_RING) {
+                NET_RING.add(obj);
+                while (NET_RING.size() > MAX_NET_LOGS) {
+                    NET_RING.remove(0);
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    public static void ensureStarted(String pkgName) {
+        if (!STARTED.compareAndSet(false, true)) {
+            return;
+        }
+        sPkgName = pkgName;
+        String socketName = "eso_conn_" + pkgName;
+        Thread t = new Thread(() -> runLoop(socketName), "EsoConnSocket");
+        t.setDaemon(true);
+        t.start();
+        Log.i(TAG, "Started socket bridge: \\0" + socketName);
+    }
+
+    private static void runLoop(String socketName) {
+        try (LocalServerSocket server = new LocalServerSocket(socketName)) {
+            while (true) {
+                try (LocalSocket client = server.accept();
+                     BufferedReader in = new BufferedReader(
+                             new InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8));
+                     PrintWriter out = new PrintWriter(
+                             new OutputStreamWriter(client.getOutputStream(), StandardCharsets.UTF_8), true)) {
+                    String line = in.readLine();
+                    if (line != null) {
+                        out.println(handleCommand(line.trim()));
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "Client error on " + socketName, t);
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Socket server failed: " + socketName, t);
+        }
+    }
+
+    private static String handleCommand(String raw) {
+        try {
+            if (!ConnectorPrefs.isEnabled(null, ConnectorPrefs.KEY_ENABLED, true)) {
+                return err("connector_disabled");
+            }
+            String cmd;
+            String arg = "";
+            int sp = raw.indexOf(' ');
+            if (sp > 0) {
+                cmd = raw.substring(0, sp).toUpperCase();
+                arg = raw.substring(sp + 1).trim();
+            } else {
+                cmd = raw.toUpperCase();
+            }
+
+            switch (cmd) {
+                case "PING": {
+                    JSONObject res = new JSONObject();
+                    res.put("status", "ok");
+                    res.put("pkg", sPkgName);
+                    Activity top = sTopActivity.get();
+                    res.put("activity", top != null ? top.getClass().getName() : "");
+                    return res.toString();
+                }
+                case "TOP_ACTIVITY": {
+                    Activity top = sTopActivity.get();
+                    JSONObject res = new JSONObject();
+                    res.put("status", "ok");
+                    res.put("activity", top != null ? top.getClass().getName() : "");
+                    res.put("has_focus", top != null && top.hasWindowFocus());
+                    return res.toString();
+                }
+                case "GET_INTENT":
+                    return runOnMain(SocketBridgeServer::dumpTopIntent);
+                case "FORCE_FOCUS":
+                    return runOnMain(() -> focusView(arg));
+                case "VIEW_DUMP":
+                    return runOnMain(SocketBridgeServer::dumpViews);
+                case "VIEW_CLICK":
+                    return runOnMain(() -> clickView(arg, false));
+                case "VIEW_LONG_CLICK":
+                    return runOnMain(() -> clickView(arg, true));
+                case "VIEW_SET_TEXT":
+                    return runOnMain(() -> setViewText(arg));
+                case "VIEW_SCROLL":
+                    return runOnMain(() -> scrollView(arg));
+                case "VIEW_WAIT":
+                    return waitView(arg);
+                case "BACK":
+                    return runOnMain(() -> {
+                        Activity top = sTopActivity.get();
+                        if (top == null) return err("no_top_activity");
+                        top.onBackPressed();
+                        return "{\"status\":\"ok\"}";
+                    });
+                case "WEBVIEW_INFO":
+                    return runOnMain(SocketBridgeServer::getWebViewInfo);
+                case "WEBVIEW_EVAL":
+                    return evalWebView(arg);
+                case "WEBVIEW_LOAD":
+                    return runOnMain(() -> loadWebViewUrl(arg));
+                case "WEBVIEW_COOKIES":
+                    return runOnMain(() -> getWebViewCookies(arg));
+                case "START_ACTIVITY":
+                    return startInternalActivity(arg);
+                case "OPEN_URI":
+                    return openUri(arg);
+                case "TOUCH":
+                    return runOnMain(() -> dispatchTap(arg));
+                case "SWIPE":
+                    return dispatchSwipe(arg);
+                case "INPUT_TEXT":
+                    return runOnMain(() -> inputTextFocused(arg));
+                case "PASTE":
+                    return runOnMain(() -> pasteTextFocused(arg));
+                case "KEY_EVENT":
+                    return runOnMain(() -> sendKeyEvent(arg));
+                case "PREFS_GET":
+                    return readPrefs(arg);
+                case "PREFS_SET":
+                    return writePrefs(arg);
+                case "NET_LOGS": {
+                    JSONObject res = new JSONObject();
+                    res.put("status", "ok");
+                    JSONArray arr = new JSONArray();
+                    synchronized (NET_RING) {
+                        for (JSONObject item : NET_RING) {
+                            arr.put(item);
+                        }
+                    }
+                    res.put("logs", arr);
+                    return res.toString();
+                }
+                case "NET_CLEAR":
+                    NET_RING.clear();
+                    return "{\"status\":\"ok\"}";
+                default:
+                    return err("unknown_cmd: " + cmd);
+            }
+        } catch (Throwable t) {
+            return err(t.getClass().getSimpleName() + ": " + t.getMessage());
+        }
+    }
+
+    private interface MainTask {
+        String run() throws Exception;
+    }
+
+    private static String runOnMain(MainTask task) throws Exception {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return task.run();
+        }
+        final String[] out = new String[1];
+        final Exception[] err = new Exception[1];
+        CountDownLatch latch = new CountDownLatch(1);
+        new Handler(Looper.getMainLooper()).post(() -> {
+            try {
+                out[0] = task.run();
+            } catch (Exception e) {
+                err[0] = e;
+            } finally {
+                latch.countDown();
+            }
+        });
+        if (!latch.await(4000, TimeUnit.MILLISECONDS)) {
+            return err("main_thread_timeout");
+        }
+        if (err[0] != null) {
+            throw err[0];
+        }
+        return out[0];
+    }
+
+    private static List<View> collectViews() {
+        List<View> list = new ArrayList<>();
+        try {
+            Class<?> wmgCls = Class.forName("android.view.WindowManagerGlobal");
+            Object wmg = wmgCls.getMethod("getInstance").invoke(null);
+            java.lang.reflect.Field fViews = wmgCls.getDeclaredField("mViews");
+            fViews.setAccessible(true);
+            Object viewsObj = fViews.get(wmg);
+            if (viewsObj instanceof List<?>) {
+                List<?> roots = (List<?>) viewsObj;
+                for (int i = roots.size() - 1; i >= 0; i--) {
+                    Object root = roots.get(i);
+                    if (root instanceof View) {
+                        traverse((View) root, list);
+                    }
+                }
+                if (!list.isEmpty()) {
+                    return list;
+                }
+            }
+        } catch (Throwable ignored) {}
+        Activity top = sTopActivity.get();
+        if (top == null || top.getWindow() == null) {
+            return Collections.emptyList();
+        }
+        traverse(top.getWindow().getDecorView(), list);
+        return list;
+    }
+
+    private static void traverse(View v, List<View> out) {
+        if (v == null || v.getVisibility() != View.VISIBLE) {
+            return;
+        }
+        out.add(v);
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                traverse(vg.getChildAt(i), out);
+            }
+        }
+    }
+
+    private static String resolveIdName(View v) {
+        int id = v.getId();
+        if (id == View.NO_ID) {
+            return "";
+        }
+        try {
+            return v.getResources().getResourceEntryName(id);
+        } catch (Throwable ignored) {
+            return String.valueOf(id);
+        }
+    }
+
+    private static String dumpViews() throws Exception {
+        List<View> views = collectViews();
+        JSONArray arr = new JSONArray();
+        int[] loc = new int[2];
+        for (int i = 0; i < views.size(); i++) {
+            View v = views.get(i);
+            String idName = resolveIdName(v);
+            String text = (v instanceof TextView) ? String.valueOf(((TextView) v).getText()) : "";
+            CharSequence descCs = v.getContentDescription();
+            String desc = descCs != null ? descCs.toString() : "";
+            boolean clickable = v.isClickable();
+            boolean editable = v instanceof EditText;
+            boolean isWeb = v instanceof WebView;
+            boolean scrollable = v.canScrollVertically(1) || v.canScrollVertically(-1);
+            if (text.isEmpty() && desc.isEmpty() && idName.isEmpty()
+                    && !clickable && !editable && !isWeb && !scrollable) {
+                continue;
+            }
+            v.getLocationOnScreen(loc);
+            JSONObject item = new JSONObject();
+            item.put("idx", i);
+            item.put("cls", v.getClass().getSimpleName());
+            if (!idName.isEmpty()) item.put("id", idName);
+            if (!text.isEmpty()) item.put("text", text);
+            if (!desc.isEmpty()) item.put("desc", desc);
+            item.put("clickable", clickable);
+            if (editable) item.put("editable", true);
+            if (scrollable) item.put("scrollable", true);
+            if (isWeb) item.put("webview", true);
+            JSONArray bounds = new JSONArray();
+            bounds.put(loc[0]);
+            bounds.put(loc[1]);
+            bounds.put(loc[0] + v.getWidth());
+            bounds.put(loc[1] + v.getHeight());
+            item.put("bounds", bounds);
+            arr.put(item);
+        }
+        JSONObject res = new JSONObject();
+        res.put("status", "ok");
+        res.put("views", arr);
+        return res.toString();
+    }
+
+    private static View findTargetView(List<View> views, String query) {
+        if (query == null || query.isEmpty()) {
+            return null;
+        }
+        try {
+            int idx = Integer.parseInt(query);
+            if (idx >= 0 && idx < views.size()) {
+                return views.get(idx);
+            }
+        } catch (NumberFormatException ignored) {}
+        for (View v : views) {
+            if (query.equals(resolveIdName(v))) {
+                return v;
+            }
+        }
+        for (View v : views) {
+            if (v instanceof TextView) {
+                String t = String.valueOf(((TextView) v).getText());
+                if (t.contains(query)) {
+                    return v;
+                }
+            }
+            CharSequence d = v.getContentDescription();
+            if (d != null && d.toString().contains(query)) {
+                return v;
+            }
+        }
+        return null;
+    }
+
+    private static String clickView(String query, boolean longClick) throws Exception {
+        List<View> views = collectViews();
+        View target = findTargetView(views, query);
+        if (target == null) {
+            return err("view_not_found: " + query);
+        }
+        View cur = target;
+        while (cur != null && !(longClick ? cur.isLongClickable() : cur.isClickable())) {
+            ViewParent p = cur.getParent();
+            cur = (p instanceof View) ? (View) p : null;
+        }
+        View clickableView = cur != null ? cur : target;
+        boolean ok = longClick ? clickableView.performLongClick() : clickableView.performClick();
+        JSONObject res = new JSONObject();
+        res.put("status", "ok");
+        res.put("clicked", ok);
+        res.put("cls", clickableView.getClass().getSimpleName());
+        return res.toString();
+    }
+
+    private static String setViewText(String arg) throws Exception {
+        int sep = arg.indexOf('|');
+        if (sep <= 0) {
+            return err("usage: VIEW_SET_TEXT <idx|id>|<text>");
+        }
+        String query = arg.substring(0, sep).trim();
+        String text = arg.substring(sep + 1);
+        List<View> views = collectViews();
+        View target = findTargetView(views, query);
+        if (!(target instanceof TextView)) {
+            return err("textview_not_found: " + query);
+        }
+        ((TextView) target).setText(text);
+        JSONObject res = new JSONObject();
+        res.put("status", "ok");
+        res.put("cls", target.getClass().getSimpleName());
+        return res.toString();
+    }
+
+    private static String scrollView(String arg) throws Exception {
+        String[] parts = arg.split("\\s+");
+        String query = parts.length > 0 ? parts[0].trim() : "";
+        String dir = parts.length > 1 ? parts[1].trim().toLowerCase() : "down";
+        List<View> views = collectViews();
+        View target = null;
+        if ("down".equalsIgnoreCase(query) || "up".equalsIgnoreCase(query)) {
+            dir = query.toLowerCase();
+            for (View v : views) {
+                if (v.canScrollVertically(1) || v.canScrollVertically(-1)) {
+                    target = v;
+                    break;
+                }
+            }
+        } else {
+            target = findTargetView(views, query);
+        }
+        if (target == null) {
+            return err("scrollable_view_not_found");
+        }
+        int dy = "up".equals(dir) ? -600 : 600;
+        target.scrollBy(0, dy);
+        JSONObject res = new JSONObject();
+        res.put("status", "ok");
+        res.put("cls", target.getClass().getSimpleName());
+        res.put("dy", dy);
+        return res.toString();
+    }
+
+    private static String waitView(String arg) throws Exception {
+        int sep = arg.lastIndexOf('|');
+        String query = arg;
+        long timeoutMs = 5000;
+        if (sep > 0) {
+            query = arg.substring(0, sep).trim();
+            try {
+                timeoutMs = Math.min(30000, Math.max(200, Long.parseLong(arg.substring(sep + 1).trim())));
+            } catch (NumberFormatException ignored) {}
+        }
+        final String targetQuery = query;
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            String found = runOnMain(() -> {
+                View v = findTargetView(collectViews(), targetQuery);
+                if (v == null) return null;
+                JSONObject res = new JSONObject();
+                res.put("status", "ok");
+                res.put("found", true);
+                res.put("cls", v.getClass().getSimpleName());
+                return res.toString();
+            });
+            if (found != null) {
+                return found;
+            }
+            Thread.sleep(60);
+        }
+        return err("wait_timeout: " + targetQuery);
+    }
+
+    private static WebView findFirstWebView() {
+        WebView best = null;
+        int bestArea = -1;
+        for (View v : collectViews()) {
+            if (v instanceof WebView) {
+                int area = v.getWidth() * v.getHeight();
+                if (area > bestArea) {
+                    bestArea = area;
+                    best = (WebView) v;
+                }
+            }
+        }
+        return best;
+    }
+
+    private static String getWebViewInfo() throws Exception {
+        JSONArray arr = new JSONArray();
+        int idx = 0;
+        for (View v : collectViews()) {
+            if (v instanceof WebView) {
+                WebView wv = (WebView) v;
+                JSONObject item = new JSONObject();
+                item.put("idx", idx++);
+                item.put("w", wv.getWidth());
+                item.put("h", wv.getHeight());
+                item.put("url", wv.getUrl() != null ? wv.getUrl() : "");
+                item.put("title", wv.getTitle() != null ? wv.getTitle() : "");
+                item.put("can_go_back", wv.canGoBack());
+                arr.put(item);
+            }
+        }
+        JSONObject res = new JSONObject();
+        res.put("status", "ok");
+        res.put("webviews", arr);
+        return res.toString();
+    }
+
+    private static String loadWebViewUrl(String url) throws Exception {
+        if (url == null || url.isEmpty()) {
+            return err("url_required");
+        }
+        WebView wv = findFirstWebView();
+        if (wv == null) {
+            return err("no_visible_webview");
+        }
+        wv.loadUrl(url);
+        return "{\"status\":\"ok\"}";
+    }
+
+    private static String getWebViewCookies(String urlArg) throws Exception {
+        String url = urlArg;
+        if (url == null || url.isEmpty()) {
+            WebView wv = findFirstWebView();
+            url = (wv != null && wv.getUrl() != null) ? wv.getUrl() : "";
+        }
+        if (url.isEmpty()) {
+            return err("url_required_or_no_webview");
+        }
+        String cookie = CookieManager.getInstance().getCookie(url);
+        JSONObject res = new JSONObject();
+        res.put("status", "ok");
+        res.put("url", url);
+        res.put("cookie", cookie != null ? cookie : "");
+        return res.toString();
+    }
+
+    private static String evalWebView(String js) throws Exception {
+        if (js == null || js.isEmpty()) {
+            return err("js_empty");
+        }
+        final String[] jsOut = new String[1];
+        CountDownLatch latch = new CountDownLatch(1);
+        new Handler(Looper.getMainLooper()).post(() -> {
+            try {
+                WebView target = findFirstWebView();
+                if (target == null) {
+                    jsOut[0] = err("no_visible_webview");
+                    latch.countDown();
+                    return;
+                }
+                target.evaluateJavascript(js, val -> {
+                    try {
+                        JSONObject res = new JSONObject();
+                        res.put("status", "ok");
+                        res.put("result", val);
+                        jsOut[0] = res.toString();
+                    } catch (Throwable t) {
+                        jsOut[0] = err(t.getMessage());
+                    } finally {
+                        latch.countDown();
+                    }
+                });
+            } catch (Throwable t) {
+                jsOut[0] = err(t.getMessage());
+                latch.countDown();
+            }
+        });
+        if (!latch.await(4500, TimeUnit.MILLISECONDS)) {
+            return err("webview_eval_timeout");
+        }
+        return jsOut[0];
+    }
+
+    private static String startInternalActivity(String clsName) throws Exception {
+        if (clsName == null || clsName.isEmpty()) {
+            return err("activity_class_required");
+        }
+        Context ctx = sTopActivity.get();
+        if (ctx == null) {
+            ctx = ConnectorPrefs.resolveAppContext();
+        }
+        if (ctx == null) {
+            return err("no_context");
+        }
+        String fqcn = clsName.startsWith(".") ? (sPkgName + clsName) : clsName;
+        Intent intent = new Intent();
+        intent.setClassName(sPkgName, fqcn);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        ctx.startActivity(intent);
+        JSONObject res = new JSONObject();
+        res.put("status", "ok");
+        res.put("started", fqcn);
+        return res.toString();
+    }
+
+    private static String openUri(String uriStr) throws Exception {
+        if (uriStr == null || uriStr.isEmpty()) {
+            return err("uri_required");
+        }
+        Context ctx = sTopActivity.get();
+        if (ctx == null) {
+            ctx = ConnectorPrefs.resolveAppContext();
+        }
+        if (ctx == null) {
+            return err("no_context");
+        }
+        Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(uriStr));
+        intent.setPackage(sPkgName);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        ctx.startActivity(intent);
+        return "{\"status\":\"ok\"}";
+    }
+
+    private static String dispatchTap(String arg) throws Exception {
+        String[] p = arg.trim().split("\\s+");
+        if (p.length < 2) {
+            return err("usage: TOUCH <x> <y>");
+        }
+        Activity top = sTopActivity.get();
+        if (top == null || top.getWindow() == null) {
+            return err("no_top_activity");
+        }
+        float x = Float.parseFloat(p[0]);
+        float y = Float.parseFloat(p[1]);
+        View decor = top.getWindow().getDecorView();
+        long downTime = SystemClock.uptimeMillis();
+        MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0);
+        MotionEvent up = MotionEvent.obtain(downTime, downTime + 25, MotionEvent.ACTION_UP, x, y, 0);
+        decor.dispatchTouchEvent(down);
+        decor.dispatchTouchEvent(up);
+        down.recycle();
+        up.recycle();
+        return "{\"status\":\"ok\"}";
+    }
+
+    private static String dispatchSwipe(String arg) throws Exception {
+        String[] p = arg.trim().split("\\s+");
+        if (p.length < 4) {
+            return err("usage: SWIPE <x1> <y1> <x2> <y2> [ms]");
+        }
+        float x1 = Float.parseFloat(p[0]);
+        float y1 = Float.parseFloat(p[1]);
+        float x2 = Float.parseFloat(p[2]);
+        float y2 = Float.parseFloat(p[3]);
+        long dur = p.length >= 5 ? Math.min(2000, Math.max(50, Long.parseLong(p[4]))) : 220L;
+        int steps = Math.max(4, (int) (dur / 16));
+        long downTime = SystemClock.uptimeMillis();
+        runOnMain(() -> {
+            Activity top = sTopActivity.get();
+            if (top == null || top.getWindow() == null) return err("no_top_activity");
+            MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x1, y1, 0);
+            top.getWindow().getDecorView().dispatchTouchEvent(down);
+            down.recycle();
+            return "{\"status\":\"ok\"}";
+        });
+        for (int i = 1; i <= steps; i++) {
+            float frac = (float) i / steps;
+            float cx = x1 + (x2 - x1) * frac;
+            float cy = y1 + (y2 - y1) * frac;
+            long evTime = downTime + (dur * i) / steps;
+            runOnMain(() -> {
+                Activity top = sTopActivity.get();
+                if (top != null && top.getWindow() != null) {
+                    MotionEvent mv = MotionEvent.obtain(downTime, evTime, MotionEvent.ACTION_MOVE, cx, cy, 0);
+                    top.getWindow().getDecorView().dispatchTouchEvent(mv);
+                    mv.recycle();
+                }
+                return "{\"status\":\"ok\"}";
+            });
+            Thread.sleep(Math.max(8, dur / steps));
+        }
+        runOnMain(() -> {
+            Activity top = sTopActivity.get();
+            if (top != null && top.getWindow() != null) {
+                MotionEvent up = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x2, y2, 0);
+                top.getWindow().getDecorView().dispatchTouchEvent(up);
+                up.recycle();
+            }
+            return "{\"status\":\"ok\"}";
+        });
+        return "{\"status\":\"ok\"}";
+    }
+
+    private static String inputTextFocused(String text) throws Exception {
+        if (text == null || text.isEmpty()) {
+            return err("text_required");
+        }
+        Activity top = sTopActivity.get();
+        if (top == null) {
+            return err("no_top_activity");
+        }
+        View focus = top.getCurrentFocus();
+        if (focus instanceof TextView) {
+            ((TextView) focus).append(text);
+            return "{\"status\":\"ok\",\"mode\":\"append\"}";
+        }
+        if (focus != null) {
+            InputConnection ic = focus.onCreateInputConnection(new EditorInfo());
+            if (ic != null && ic.commitText(text, 1)) {
+                return "{\"status\":\"ok\",\"mode\":\"input_connection\"}";
+            }
+        }
+        KeyCharacterMap kcm = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
+        KeyEvent[] events = kcm.getEvents(text.toCharArray());
+        if (events != null) {
+            for (KeyEvent ev : events) {
+                top.dispatchKeyEvent(ev);
+            }
+            return "{\"status\":\"ok\",\"mode\":\"key_events\"}";
+        }
+        return err("cannot_dispatch_text");
+    }
+
+    private static String pasteTextFocused(String text) throws Exception {
+        if (text == null) {
+            return err("text_required");
+        }
+        Activity top = sTopActivity.get();
+        if (top == null) {
+            return err("no_top_activity");
+        }
+        ClipboardManager cm = (ClipboardManager) top.getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(ClipData.newPlainText("eso", text));
+        }
+        long now = SystemClock.uptimeMillis();
+        top.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PASTE, 0));
+        top.dispatchKeyEvent(new KeyEvent(now, now + 15, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_PASTE, 0));
+        return "{\"status\":\"ok\"}";
+    }
+
+    private static String sendKeyEvent(String arg) throws Exception {
+        Activity top = sTopActivity.get();
+        if (top == null) {
+            return err("no_top_activity");
+        }
+        int code = Integer.parseInt(arg.trim());
+        long now = SystemClock.uptimeMillis();
+        top.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0));
+        top.dispatchKeyEvent(new KeyEvent(now, now + 15, KeyEvent.ACTION_UP, code, 0));
+        return "{\"status\":\"ok\",\"key\":" + code + "}";
+    }
+
+    private static String dumpTopIntent() throws Exception {
+        Activity top = sTopActivity.get();
+        if (top == null) {
+            return err("no_top_activity");
+        }
+        Intent in = top.getIntent();
+        JSONObject res = new JSONObject();
+        res.put("status", "ok");
+        res.put("activity", top.getClass().getName());
+        if (in != null) {
+            res.put("action", in.getAction() != null ? in.getAction() : "");
+            res.put("data", in.getDataString() != null ? in.getDataString() : "");
+            JSONObject extras = new JSONObject();
+            android.os.Bundle b = in.getExtras();
+            if (b != null) {
+                for (String k : b.keySet()) {
+                    extras.put(k, String.valueOf(b.get(k)));
+                }
+            }
+            res.put("extras", extras);
+        }
+        return res.toString();
+    }
+
+    private static String focusView(String query) throws Exception {
+        View target = findTargetView(collectViews(), query);
+        if (target == null) {
+            return err("view_not_found: " + query);
+        }
+        target.setFocusableInTouchMode(true);
+        boolean ok = target.requestFocus();
+        JSONObject res = new JSONObject();
+        res.put("status", "ok");
+        res.put("focused", ok);
+        res.put("cls", target.getClass().getSimpleName());
+        return res.toString();
+    }
+
+    private static String readPrefs(String prefName) throws Exception {
+        Context ctx = ConnectorPrefs.resolveAppContext();
+        if (ctx == null) {
+            return err("no_context");
+        }
+        String name = (prefName == null || prefName.isEmpty()) ? (sPkgName + "_preferences") : prefName;
+        SharedPreferences sp = ctx.getSharedPreferences(name, Context.MODE_PRIVATE);
+        JSONObject data = new JSONObject();
+        for (Map.Entry<String, ?> entry : sp.getAll().entrySet()) {
+            data.put(entry.getKey(), String.valueOf(entry.getValue()));
+        }
+        JSONObject res = new JSONObject();
+        res.put("status", "ok");
+        res.put("name", name);
+        res.put("entries", data);
+        return res.toString();
+    }
+
+    private static String writePrefs(String arg) throws Exception {
+        String[] parts = arg.split("\\|", 4);
+        if (parts.length < 4) {
+            return err("usage: PREFS_SET <prefName>|<key>|<str|int|bool>|<val>");
+        }
+        Context ctx = ConnectorPrefs.resolveAppContext();
+        if (ctx == null) {
+            return err("no_context");
+        }
+        String name = parts[0].trim().isEmpty() ? (sPkgName + "_preferences") : parts[0].trim();
+        String key = parts[1].trim();
+        String type = parts[2].trim().toLowerCase();
+        String val = parts[3];
+        SharedPreferences.Editor ed = ctx.getSharedPreferences(name, Context.MODE_PRIVATE).edit();
+        switch (type) {
+            case "int":
+                ed.putInt(key, Integer.parseInt(val.trim()));
+                break;
+            case "bool":
+                ed.putBoolean(key, Boolean.parseBoolean(val.trim()));
+                break;
+            default:
+                ed.putString(key, val);
+                break;
+        }
+        ed.apply();
+        return "{\"status\":\"ok\"}";
+    }
+
+    private static String err(String msg) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("status", "error");
+            obj.put("message", msg);
+            return obj.toString();
+        } catch (Throwable ignored) {
+            return "{\"status\":\"error\"}";
+        }
+    }
+}
