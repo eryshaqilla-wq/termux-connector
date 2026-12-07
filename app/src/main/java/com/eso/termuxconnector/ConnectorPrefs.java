@@ -13,6 +13,10 @@ public final class ConnectorPrefs {
     public static final String KEY_NET_SNIFF = "eso_conn_net_sniff";
     public static final String KEY_NO_SECURE = "eso_conn_no_secure";
     public static final String KEY_BIO_BYPASS = "eso_conn_bio_bypass";
+    public static final String KEY_FORCE_FOCUS = "eso_conn_force_focus";
+    public static final String KEY_TOAST_CAPTURE = "eso_conn_toast_capture";
+    public static final String KEY_STEALTH_ENV = "eso_conn_stealth_env";
+    public static final String KEY_WEBVIEW_DEBUG = "eso_conn_webview_debug";
 
     private ConnectorPrefs() {}
 

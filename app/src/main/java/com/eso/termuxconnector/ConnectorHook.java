@@ -2,27 +2,35 @@ package com.eso.termuxconnector;
 
 import android.app.Activity;
 import android.content.ContentResolver;
+import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.ServiceInfo;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.MotionEvent;
 import android.view.SurfaceView;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
+import android.view.accessibility.AccessibilityManager;
 import android.view.inputmethod.InputMethodInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.TextView;
+import android.widget.Toast;
 
 import org.json.JSONObject;
 
+import java.io.File;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -33,6 +41,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import io.github.libxposed.api.XposedModule;
 
@@ -46,7 +55,12 @@ public class ConnectorHook extends XposedModule {
             Collections.synchronizedMap(new WeakHashMap<>());
     private static final Map<Object, BiometricState> BIO_STATES =
             Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<Toast, String> TOAST_TEXTS =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    private static final AtomicBoolean WEBVIEW_DEBUG_SET = new AtomicBoolean(false);
     private static volatile Boolean bioBypassOverride = null;
+    private static volatile Boolean focusSpoofOverride = null;
+    private static volatile Boolean stealthEnvOverride = null;
 
     private static final class BiometricState {
         final Executor executor;
@@ -74,6 +88,38 @@ public class ConnectorHook extends XposedModule {
         return ConnectorPrefs.isEnabled(null, ConnectorPrefs.KEY_BIO_BYPASS, true);
     }
 
+    public static void setFocusSpoofOverride(Boolean enabled) {
+        focusSpoofOverride = enabled;
+    }
+
+    public static Boolean getFocusSpoofOverride() {
+        return focusSpoofOverride;
+    }
+
+    public static boolean isFocusSpoofEnabled() {
+        Boolean ov = focusSpoofOverride;
+        if (ov != null) {
+            return ov;
+        }
+        return ConnectorPrefs.isEnabled(null, ConnectorPrefs.KEY_FORCE_FOCUS, true);
+    }
+
+    public static void setStealthEnvOverride(Boolean enabled) {
+        stealthEnvOverride = enabled;
+    }
+
+    public static Boolean getStealthEnvOverride() {
+        return stealthEnvOverride;
+    }
+
+    public static boolean isStealthEnvEnabled() {
+        Boolean ov = stealthEnvOverride;
+        if (ov != null) {
+            return ov;
+        }
+        return ConnectorPrefs.isEnabled(null, ConnectorPrefs.KEY_STEALTH_ENV, true);
+    }
+
     public ConnectorHook() {}
 
     @Override
@@ -96,6 +142,10 @@ public class ConnectorHook extends XposedModule {
         hookGboardSpoof();
         hookNetworkSniffer(cl);
         hookBiometricBypass(cl);
+        hookFocusAndInteractiveSpoof();
+        hookToastCapture();
+        hookStealthEnv();
+        hookWebViewDebug();
     }
 
     private static String getCurrentProcessName(String fallback) {
@@ -607,5 +657,348 @@ public class ConnectorHook extends XposedModule {
             }
         }
         return null;
+    }
+
+    /**
+     * Keeps headless Virtual Display & SCREEN_STEALTH apps active by spoofing
+     * window focus and PowerManager interactive/screen-on state.
+     */
+    private void hookFocusAndInteractiveSpoof() {
+        try {
+            Method viewFocus = View.class.getDeclaredMethod("hasWindowFocus");
+            hook(viewFocus).intercept(chain -> {
+                if (isFocusSpoofEnabled()) {
+                    Object self = chain.getThisObject();
+                    if (self instanceof View && ((View) self).isAttachedToWindow()) {
+                        return Boolean.TRUE;
+                    }
+                }
+                return chain.proceed();
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "View.hasWindowFocus hook failed", t);
+        }
+
+        try {
+            Method actFocus = Activity.class.getDeclaredMethod("hasWindowFocus");
+            hook(actFocus).intercept(chain -> {
+                if (isFocusSpoofEnabled()) {
+                    return Boolean.TRUE;
+                }
+                return chain.proceed();
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "Activity.hasWindowFocus hook failed", t);
+        }
+
+        try {
+            Method onFocusChanged = Activity.class.getDeclaredMethod("onWindowFocusChanged", boolean.class);
+            hook(onFocusChanged).intercept(chain -> {
+                try {
+                    List<Object> args = chain.getArgs();
+                    if (isFocusSpoofEnabled() && args != null && !args.isEmpty()
+                            && Boolean.FALSE.equals(args.get(0))) {
+                        args.set(0, Boolean.TRUE);
+                    }
+                } catch (Throwable ignored) {}
+                return chain.proceed();
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "Activity.onWindowFocusChanged hook failed", t);
+        }
+
+        try {
+            Method isInteractive = PowerManager.class.getDeclaredMethod("isInteractive");
+            hook(isInteractive).intercept(chain -> {
+                if (isFocusSpoofEnabled()) {
+                    return Boolean.TRUE;
+                }
+                return chain.proceed();
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "PowerManager.isInteractive hook failed", t);
+        }
+
+        try {
+            Method isScreenOn = PowerManager.class.getDeclaredMethod("isScreenOn");
+            hook(isScreenOn).intercept(chain -> {
+                if (isFocusSpoofEnabled()) {
+                    return Boolean.TRUE;
+                }
+                return chain.proceed();
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Captures in-app Toast messages directly into SocketBridgeServer (TOAST_LOGS)
+     * so headless recordings and assertions do not rely on screenshots.
+     */
+    private void hookToastCapture() {
+        try {
+            Method makeTextCs = Toast.class.getDeclaredMethod(
+                    "makeText", Context.class, CharSequence.class, int.class);
+            hook(makeTextCs).intercept(chain -> {
+                Object res = chain.proceed();
+                try {
+                    if (res instanceof Toast) {
+                        List<Object> args = chain.getArgs();
+                        if (args != null && args.size() >= 2 && args.get(1) != null) {
+                            TOAST_TEXTS.put((Toast) res, String.valueOf(args.get(1)));
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                return res;
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "Toast.makeText(CharSequence) hook failed", t);
+        }
+
+        try {
+            Method makeTextRes = Toast.class.getDeclaredMethod(
+                    "makeText", Context.class, int.class, int.class);
+            hook(makeTextRes).intercept(chain -> {
+                Object res = chain.proceed();
+                try {
+                    if (res instanceof Toast) {
+                        List<Object> args = chain.getArgs();
+                        if (args != null && args.size() >= 2
+                                && args.get(0) instanceof Context
+                                && args.get(1) instanceof Integer) {
+                            String txt = ((Context) args.get(0)).getString((Integer) args.get(1));
+                            TOAST_TEXTS.put((Toast) res, txt);
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                return res;
+            });
+        } catch (Throwable ignored) {}
+
+        try {
+            Method setTextCs = Toast.class.getDeclaredMethod("setText", CharSequence.class);
+            hook(setTextCs).intercept(chain -> {
+                try {
+                    Object self = chain.getThisObject();
+                    List<Object> args = chain.getArgs();
+                    if (self instanceof Toast && args != null && !args.isEmpty() && args.get(0) != null) {
+                        TOAST_TEXTS.put((Toast) self, String.valueOf(args.get(0)));
+                    }
+                } catch (Throwable ignored) {}
+                return chain.proceed();
+            });
+        } catch (Throwable ignored) {}
+
+        try {
+            Method show = Toast.class.getDeclaredMethod("show");
+            hook(show).intercept(chain -> {
+                try {
+                    if (ConnectorPrefs.isEnabled(null, ConnectorPrefs.KEY_TOAST_CAPTURE, true)) {
+                        Object self = chain.getThisObject();
+                        if (self instanceof Toast) {
+                            Toast toast = (Toast) self;
+                            String txt = TOAST_TEXTS.get(toast);
+                            if (txt == null || txt.isEmpty()) {
+                                txt = extractTextFromView(toast.getView());
+                            }
+                            if (txt != null && !txt.isEmpty()) {
+                                SocketBridgeServer.addToastLog(txt, toast.getDuration());
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                return chain.proceed();
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "Toast.show hook failed", t);
+        }
+    }
+
+    private static String extractTextFromView(View v) {
+        if (v == null) {
+            return null;
+        }
+        if (v instanceof TextView) {
+            CharSequence cs = ((TextView) v).getText();
+            return cs != null ? cs.toString() : null;
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                String child = extractTextFromView(vg.getChildAt(i));
+                if (child != null && !child.isEmpty()) {
+                    if (sb.length() > 0) sb.append(' ');
+                    sb.append(child);
+                }
+            }
+            return sb.length() > 0 ? sb.toString() : null;
+        }
+        return null;
+    }
+
+    /**
+     * Hides Accessibility services and ADB/Developer Options flags from target apps
+     * that refuse to run when automation/debugging is enabled.
+     */
+    private void hookStealthEnv() {
+        try {
+            Method isEnabled = AccessibilityManager.class.getDeclaredMethod("isEnabled");
+            hook(isEnabled).intercept(chain -> {
+                if (isStealthEnvEnabled()) {
+                    return Boolean.FALSE;
+                }
+                return chain.proceed();
+            });
+
+            Method isTouchExpl = AccessibilityManager.class.getDeclaredMethod("isTouchExplorationEnabled");
+            hook(isTouchExpl).intercept(chain -> {
+                if (isStealthEnvEnabled()) {
+                    return Boolean.FALSE;
+                }
+                return chain.proceed();
+            });
+
+            Method getEnabledList = AccessibilityManager.class.getDeclaredMethod(
+                    "getEnabledAccessibilityServiceList", int.class);
+            hook(getEnabledList).intercept(chain -> {
+                if (isStealthEnvEnabled()) {
+                    return Collections.emptyList();
+                }
+                return chain.proceed();
+            });
+
+            Method getInstalledList = AccessibilityManager.class.getDeclaredMethod(
+                    "getInstalledAccessibilityServiceList");
+            hook(getInstalledList).intercept(chain -> {
+                if (isStealthEnvEnabled()) {
+                    return Collections.emptyList();
+                }
+                return chain.proceed();
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "AccessibilityManager stealth hook failed", t);
+        }
+
+        hookHiddenSettingsClass(Settings.Global.class);
+        hookHiddenSettingsClass(Settings.Secure.class);
+        hookAntiRootChecks();
+    }
+
+    private void hookAntiRootChecks() {
+        try {
+            if (isStealthEnvEnabled() && "test-keys".equals(Build.TAGS)) {
+                Field tagsField = Build.class.getDeclaredField("TAGS");
+                tagsField.setAccessible(true);
+                tagsField.set(null, "release-keys");
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            Method fileExists = File.class.getDeclaredMethod("exists");
+            hook(fileExists).intercept(chain -> {
+                if (isStealthEnvEnabled()) {
+                    Object self = chain.getThisObject();
+                    if (self instanceof File && isRootIndicatorPath(((File) self).getPath())) {
+                        return Boolean.FALSE;
+                    }
+                }
+                return chain.proceed();
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "File.exists anti-root hook failed", t);
+        }
+    }
+
+    private static boolean isRootIndicatorPath(String path) {
+        if (path == null || path.isEmpty()) {
+            return false;
+        }
+        if (path.endsWith("/su") || "/su".equals(path) || path.endsWith("/busybox")) {
+            return true;
+        }
+        return path.contains("/data/adb/")
+                || path.contains("Superuser.apk")
+                || path.contains("magisk")
+                || path.contains("kernelsu")
+                || path.contains("apatch")
+                || path.contains("/sbin/.magisk");
+    }
+
+    private void hookHiddenSettingsClass(Class<?> settingsCls) {
+        try {
+            Method getInt2 = settingsCls.getDeclaredMethod("getInt", ContentResolver.class, String.class);
+            hook(getInt2).intercept(chain -> {
+                if (isStealthEnvEnabled() && isHiddenDevSettingKey(chain.getArgs())) {
+                    return 0;
+                }
+                return chain.proceed();
+            });
+        } catch (Throwable ignored) {}
+
+        try {
+            Method getInt3 = settingsCls.getDeclaredMethod("getInt", ContentResolver.class, String.class, int.class);
+            hook(getInt3).intercept(chain -> {
+                if (isStealthEnvEnabled() && isHiddenDevSettingKey(chain.getArgs())) {
+                    return 0;
+                }
+                return chain.proceed();
+            });
+        } catch (Throwable ignored) {}
+
+        try {
+            Method getStr = settingsCls.getDeclaredMethod("getString", ContentResolver.class, String.class);
+            hook(getStr).intercept(chain -> {
+                if (isStealthEnvEnabled() && isHiddenDevSettingKey(chain.getArgs())) {
+                    return "0";
+                }
+                return chain.proceed();
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    private static boolean isHiddenDevSettingKey(List<Object> args) {
+        if (args == null || args.size() < 2 || !(args.get(1) instanceof String)) {
+            return false;
+        }
+        String key = (String) args.get(1);
+        return "adb_enabled".equals(key)
+                || "development_settings_enabled".equals(key)
+                || "adb_wifi_enabled".equals(key);
+    }
+
+    /**
+     * Forces WebView.setWebContentsDebuggingEnabled(true) inside target apps so
+     * hybrid/WebView screens can be inspected accurately via CDP or WEBVIEW_EVAL.
+     */
+    private void hookWebViewDebug() {
+        try {
+            Method setDebug = WebView.class.getDeclaredMethod("setWebContentsDebuggingEnabled", boolean.class);
+            hook(setDebug).intercept(chain -> {
+                try {
+                    List<Object> args = chain.getArgs();
+                    if (args != null && !args.isEmpty()
+                            && Boolean.FALSE.equals(args.get(0))
+                            && ConnectorPrefs.isEnabled(null, ConnectorPrefs.KEY_WEBVIEW_DEBUG, true)) {
+                        args.set(0, Boolean.TRUE);
+                    }
+                } catch (Throwable ignored) {}
+                return chain.proceed();
+            });
+
+            for (Constructor<?> ctor : WebView.class.getDeclaredConstructors()) {
+                hook(ctor).intercept(chain -> {
+                    Object res = chain.proceed();
+                    try {
+                        if (WEBVIEW_DEBUG_SET.compareAndSet(false, true)
+                                && ConnectorPrefs.isEnabled(null, ConnectorPrefs.KEY_WEBVIEW_DEBUG, true)) {
+                            WebView.setWebContentsDebuggingEnabled(true);
+                        }
+                    } catch (Throwable ignored) {}
+                    return res;
+                });
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "WebView debug hook failed", t);
+        }
     }
 }

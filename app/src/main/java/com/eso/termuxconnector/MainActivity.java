@@ -55,6 +55,26 @@ public class MainActivity extends Activity {
                     ConnectorPrefs.KEY_BIO_BYPASS,
                     "Bypass Biometric / Fingerprint (Per-App)",
                     "Lewati prompt sidik jari non-crypto di app yang dicentang di scope Vector",
+                    true),
+            new ToggleItem(
+                    ConnectorPrefs.KEY_FORCE_FOCUS,
+                    "Force WindowFocus & Screen Interactive",
+                    "Pastikan app tetap aktif di Virtual Display (--headless) & SCREEN_STEALTH tanpa pause",
+                    true),
+            new ToggleItem(
+                    ConnectorPrefs.KEY_TOAST_CAPTURE,
+                    "In-App Toast Interceptor (TOAST_LOGS)",
+                    "Tangkap teks Toast/notif singkat langsung ke socket \\0eso_conn_<pkg>",
+                    true),
+            new ToggleItem(
+                    ConnectorPrefs.KEY_STEALTH_ENV,
+                    "Anti-Accessibility, Anti-ADB & Anti-Root",
+                    "Sembunyikan status Accessibility, ADB, Dev Options, dan jalur root/Magisk/KSU dari app target",
+                    true),
+            new ToggleItem(
+                    ConnectorPrefs.KEY_WEBVIEW_DEBUG,
+                    "Force WebView DevTools Debugging",
+                    "Paksa WebView.setWebContentsDebuggingEnabled(true) untuk inspeksi & kontrol akurat",
                     true)
     };
 

@@ -34,6 +34,7 @@ import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
@@ -51,9 +52,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class SocketBridgeServer {
 
     private static final String TAG = "TermuxConnector";
-    private static final int MAX_NET_LOGS = 50;
+    private static final int MAX_NET_LOGS = 80;
+    private static final int MAX_TOAST_LOGS = 30;
     private static final List<JSONObject> NET_RING =
             Collections.synchronizedList(new LinkedList<>());
+    private static final List<JSONObject> TOAST_RING =
+            Collections.synchronizedList(new LinkedList<>());
+    private static volatile String sLastToast = "";
     private static final AtomicBoolean STARTED = new AtomicBoolean(false);
     private static volatile WeakReference<Activity> sTopActivity = new WeakReference<>(null);
     private static volatile String sPkgName = "";
@@ -96,6 +101,29 @@ public final class SocketBridgeServer {
                 NET_RING.add(obj);
                 while (NET_RING.size() > MAX_NET_LOGS) {
                     NET_RING.remove(0);
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    public static void addToastLog(String text, int duration) {
+        if (text == null) {
+            return;
+        }
+        String clean = text.trim();
+        if (clean.isEmpty()) {
+            return;
+        }
+        try {
+            sLastToast = clean;
+            JSONObject obj = new JSONObject();
+            obj.put("ts", System.currentTimeMillis());
+            obj.put("text", clean);
+            obj.put("duration", duration);
+            synchronized (TOAST_RING) {
+                TOAST_RING.add(obj);
+                while (TOAST_RING.size() > MAX_TOAST_LOGS) {
+                    TOAST_RING.remove(0);
                 }
             }
         } catch (Throwable ignored) {}
@@ -211,6 +239,13 @@ public final class SocketBridgeServer {
                     return readPrefs(cmdArg);
                 case "PREFS_SET":
                     return writePrefs(cmdArg);
+                case "PREFS_LIST":
+                case "PREFS_ALL":
+                    return listAllPrefs();
+                case "CLIP_GET":
+                    return runOnMain(SocketBridgeServer::getClipboardText);
+                case "CLIP_SET":
+                    return runOnMain(() -> setClipboardText(cmdArg));
                 case "NET_LOGS": {
                     JSONObject res = new JSONObject();
                     res.put("status", "ok");
@@ -241,6 +276,59 @@ public final class SocketBridgeServer {
                     res.put("status", "ok");
                     res.put("enabled", ConnectorHook.isBioBypassEnabled());
                     Boolean ov = ConnectorHook.getBioBypassOverride();
+                    res.put("override", ov != null ? ov : JSONObject.NULL);
+                    return res.toString();
+                }
+                case "TOAST_LOGS": {
+                    JSONObject res = new JSONObject();
+                    res.put("status", "ok");
+                    res.put("last_toast", sLastToast);
+                    JSONArray arr = new JSONArray();
+                    synchronized (TOAST_RING) {
+                        for (JSONObject item : TOAST_RING) {
+                            arr.put(item);
+                        }
+                    }
+                    res.put("logs", arr);
+                    return res.toString();
+                }
+                case "TOAST_CLEAR":
+                    TOAST_RING.clear();
+                    sLastToast = "";
+                    return "{\"status\":\"ok\"}";
+                case "FOCUS_SPOOF": {
+                    String arg = cmdArg.trim().toLowerCase();
+                    if ("on".equals(arg) || "1".equals(arg) || "true".equals(arg)) {
+                        ConnectorHook.setFocusSpoofOverride(Boolean.TRUE);
+                    } else if ("off".equals(arg) || "0".equals(arg) || "false".equals(arg)) {
+                        ConnectorHook.setFocusSpoofOverride(Boolean.FALSE);
+                    } else if ("reset".equals(arg) || "auto".equals(arg)) {
+                        ConnectorHook.setFocusSpoofOverride(null);
+                    } else if (!arg.isEmpty()) {
+                        return err("usage: FOCUS_SPOOF [on|off|reset]");
+                    }
+                    JSONObject res = new JSONObject();
+                    res.put("status", "ok");
+                    res.put("enabled", ConnectorHook.isFocusSpoofEnabled());
+                    Boolean ov = ConnectorHook.getFocusSpoofOverride();
+                    res.put("override", ov != null ? ov : JSONObject.NULL);
+                    return res.toString();
+                }
+                case "STEALTH_ENV": {
+                    String arg = cmdArg.trim().toLowerCase();
+                    if ("on".equals(arg) || "1".equals(arg) || "true".equals(arg)) {
+                        ConnectorHook.setStealthEnvOverride(Boolean.TRUE);
+                    } else if ("off".equals(arg) || "0".equals(arg) || "false".equals(arg)) {
+                        ConnectorHook.setStealthEnvOverride(Boolean.FALSE);
+                    } else if ("reset".equals(arg) || "auto".equals(arg)) {
+                        ConnectorHook.setStealthEnvOverride(null);
+                    } else if (!arg.isEmpty()) {
+                        return err("usage: STEALTH_ENV [on|off|reset]");
+                    }
+                    JSONObject res = new JSONObject();
+                    res.put("status", "ok");
+                    res.put("enabled", ConnectorHook.isStealthEnvEnabled());
+                    Boolean ov = ConnectorHook.getStealthEnvOverride();
                     res.put("override", ov != null ? ov : JSONObject.NULL);
                     return res.toString();
                 }
@@ -887,6 +975,71 @@ public final class SocketBridgeServer {
                 break;
         }
         ed.apply();
+        return "{\"status\":\"ok\"}";
+    }
+
+    private static String listAllPrefs() throws Exception {
+        Context ctx = ConnectorPrefs.resolveAppContext();
+        if (ctx == null) {
+            return err("no_context");
+        }
+        File prefsDir = new File(ctx.getApplicationInfo().dataDir, "shared_prefs");
+        JSONObject filesObj = new JSONObject();
+        File[] files = prefsDir.listFiles();
+        if (files != null) {
+            for (File f : files) {
+                String fname = f.getName();
+                if (!fname.endsWith(".xml")) {
+                    continue;
+                }
+                String prefName = fname.substring(0, fname.length() - 4);
+                SharedPreferences sp = ctx.getSharedPreferences(prefName, Context.MODE_PRIVATE);
+                JSONObject data = new JSONObject();
+                for (Map.Entry<String, ?> entry : sp.getAll().entrySet()) {
+                    data.put(entry.getKey(), String.valueOf(entry.getValue()));
+                }
+                filesObj.put(prefName, data);
+            }
+        }
+        JSONObject res = new JSONObject();
+        res.put("status", "ok");
+        res.put("files", filesObj);
+        return res.toString();
+    }
+
+    private static String getClipboardText() throws Exception {
+        Context ctx = resolveUiContext();
+        if (ctx == null) {
+            return err("no_context");
+        }
+        ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm == null) {
+            return err("no_clipboard_service");
+        }
+        String text = "";
+        ClipData clip = cm.getPrimaryClip();
+        if (clip != null && clip.getItemCount() > 0) {
+            CharSequence cs = clip.getItemAt(0).coerceToText(ctx);
+            if (cs != null) {
+                text = cs.toString();
+            }
+        }
+        JSONObject res = new JSONObject();
+        res.put("status", "ok");
+        res.put("text", text);
+        return res.toString();
+    }
+
+    private static String setClipboardText(String text) throws Exception {
+        Context ctx = resolveUiContext();
+        if (ctx == null) {
+            return err("no_context");
+        }
+        ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm == null) {
+            return err("no_clipboard_service");
+        }
+        cm.setPrimaryClip(ClipData.newPlainText("eso", text != null ? text : ""));
         return "{\"status\":\"ok\"}";
     }
 
