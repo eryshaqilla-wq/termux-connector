@@ -19,6 +19,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
+import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityManager;
 import android.view.inputmethod.InputMethodInfo;
 import android.view.inputmethod.InputMethodManager;
@@ -872,6 +873,15 @@ public class ConnectorHook extends XposedModule {
             hook(getInstalledList).intercept(chain -> {
                 if (isStealthEnvEnabled()) {
                     return Collections.emptyList();
+                }
+                return chain.proceed();
+            });
+
+            Method sendEvent = AccessibilityManager.class.getDeclaredMethod(
+                    "sendAccessibilityEvent", AccessibilityEvent.class);
+            hook(sendEvent).intercept(chain -> {
+                if (isStealthEnvEnabled()) {
+                    return null;
                 }
                 return chain.proceed();
             });
