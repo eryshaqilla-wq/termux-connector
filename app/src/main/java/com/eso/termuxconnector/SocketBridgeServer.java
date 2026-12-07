@@ -433,6 +433,52 @@ public final class SocketBridgeServer {
         return out[0];
     }
 
+    private static View getTopRootView() {
+        try {
+            Class<?> wmgCls = Class.forName("android.view.WindowManagerGlobal");
+            Object wmg = wmgCls.getMethod("getInstance").invoke(null);
+            java.lang.reflect.Field fViews = wmgCls.getDeclaredField("mViews");
+            fViews.setAccessible(true);
+            Object viewsObj = fViews.get(wmg);
+            if (viewsObj instanceof List<?>) {
+                List<?> roots = (List<?>) viewsObj;
+                for (int i = roots.size() - 1; i >= 0; i--) {
+                    Object root = roots.get(i);
+                    if (root instanceof View && ((View) root).getVisibility() == View.VISIBLE
+                            && ((View) root).getWidth() > 0 && ((View) root).getHeight() > 0) {
+                        return (View) root;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        Activity top = sTopActivity.get();
+        return (top != null && top.getWindow() != null) ? top.getWindow().getDecorView() : null;
+    }
+
+    private static View findFocusedViewInRoots() {
+        try {
+            Class<?> wmgCls = Class.forName("android.view.WindowManagerGlobal");
+            Object wmg = wmgCls.getMethod("getInstance").invoke(null);
+            java.lang.reflect.Field fViews = wmgCls.getDeclaredField("mViews");
+            fViews.setAccessible(true);
+            Object viewsObj = fViews.get(wmg);
+            if (viewsObj instanceof List<?>) {
+                List<?> roots = (List<?>) viewsObj;
+                for (int i = roots.size() - 1; i >= 0; i--) {
+                    Object root = roots.get(i);
+                    if (root instanceof View && ((View) root).getVisibility() == View.VISIBLE) {
+                        View f = ((View) root).findFocus();
+                        if (f != null) {
+                            return f;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        Activity top = sTopActivity.get();
+        return top != null ? top.getCurrentFocus() : null;
+    }
+
     private static List<View> collectViews() {
         List<View> list = new ArrayList<>();
         try {
@@ -557,15 +603,25 @@ public final class SocketBridgeServer {
         }
         for (View v : views) {
             if (v instanceof TextView) {
-                String t = String.valueOf(((TextView) v).getText());
-                if (t.contains(query)) {
-                    return v;
-                }
+                CharSequence cs = ((TextView) v).getText();
+                String t = cs != null ? cs.toString() : "";
+                if (t.equals(query)) return v;
+                CharSequence hcs = ((TextView) v).getHint();
+                if (hcs != null && hcs.toString().equals(query)) return v;
             }
             CharSequence d = v.getContentDescription();
-            if (d != null && d.toString().contains(query)) {
-                return v;
+            if (d != null && d.toString().equals(query)) return v;
+        }
+        for (View v : views) {
+            if (v instanceof TextView) {
+                CharSequence cs = ((TextView) v).getText();
+                String t = cs != null ? cs.toString() : "";
+                if (t.contains(query)) return v;
+                CharSequence hcs = ((TextView) v).getHint();
+                if (hcs != null && hcs.toString().contains(query)) return v;
             }
+            CharSequence d = v.getContentDescription();
+            if (d != null && d.toString().contains(query)) return v;
         }
         return null;
     }
@@ -898,13 +954,14 @@ public final class SocketBridgeServer {
         if (p.length < 2) {
             return err("usage: TOUCH <x> <y>");
         }
-        Activity top = sTopActivity.get();
-        if (top == null || top.getWindow() == null) {
-            return err("no_top_activity");
+        View decor = getTopRootView();
+        if (decor == null) {
+            return err("no_top_window");
         }
-        float x = Float.parseFloat(p[0]);
-        float y = Float.parseFloat(p[1]);
-        View decor = top.getWindow().getDecorView();
+        int[] loc = new int[2];
+        decor.getLocationOnScreen(loc);
+        float x = Float.parseFloat(p[0]) - loc[0];
+        float y = Float.parseFloat(p[1]) - loc[1];
         long downTime = SystemClock.uptimeMillis();
         MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0);
         MotionEvent up = MotionEvent.obtain(downTime, downTime + 25, MotionEvent.ACTION_UP, x, y, 0);
@@ -928,10 +985,12 @@ public final class SocketBridgeServer {
         int steps = Math.max(4, (int) (dur / 16));
         long downTime = SystemClock.uptimeMillis();
         runOnMain(() -> {
-            Activity top = sTopActivity.get();
-            if (top == null || top.getWindow() == null) return err("no_top_activity");
-            MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x1, y1, 0);
-            top.getWindow().getDecorView().dispatchTouchEvent(down);
+            View decor = getTopRootView();
+            if (decor == null) return err("no_top_window");
+            int[] loc = new int[2];
+            decor.getLocationOnScreen(loc);
+            MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x1 - loc[0], y1 - loc[1], 0);
+            decor.dispatchTouchEvent(down);
             down.recycle();
             return "{\"status\":\"ok\"}";
         });
@@ -941,10 +1000,12 @@ public final class SocketBridgeServer {
             float cy = y1 + (y2 - y1) * frac;
             long evTime = downTime + (dur * i) / steps;
             runOnMain(() -> {
-                Activity top = sTopActivity.get();
-                if (top != null && top.getWindow() != null) {
-                    MotionEvent mv = MotionEvent.obtain(downTime, evTime, MotionEvent.ACTION_MOVE, cx, cy, 0);
-                    top.getWindow().getDecorView().dispatchTouchEvent(mv);
+                View decor = getTopRootView();
+                if (decor != null) {
+                    int[] loc = new int[2];
+                    decor.getLocationOnScreen(loc);
+                    MotionEvent mv = MotionEvent.obtain(downTime, evTime, MotionEvent.ACTION_MOVE, cx - loc[0], cy - loc[1], 0);
+                    decor.dispatchTouchEvent(mv);
                     mv.recycle();
                 }
                 return "{\"status\":\"ok\"}";
@@ -952,10 +1013,12 @@ public final class SocketBridgeServer {
             Thread.sleep(Math.max(8, dur / steps));
         }
         runOnMain(() -> {
-            Activity top = sTopActivity.get();
-            if (top != null && top.getWindow() != null) {
-                MotionEvent up = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x2, y2, 0);
-                top.getWindow().getDecorView().dispatchTouchEvent(up);
+            View decor = getTopRootView();
+            if (decor != null) {
+                int[] loc = new int[2];
+                decor.getLocationOnScreen(loc);
+                MotionEvent up = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x2 - loc[0], y2 - loc[1], 0);
+                decor.dispatchTouchEvent(up);
                 up.recycle();
             }
             return "{\"status\":\"ok\"}";
@@ -967,11 +1030,7 @@ public final class SocketBridgeServer {
         if (text == null || text.isEmpty()) {
             return err("text_required");
         }
-        Activity top = sTopActivity.get();
-        if (top == null) {
-            return err("no_top_activity");
-        }
-        View focus = top.getCurrentFocus();
+        View focus = findFocusedViewInRoots();
         if (focus instanceof TextView) {
             ((TextView) focus).append(text);
             return "{\"status\":\"ok\",\"mode\":\"append\"}";
@@ -982,11 +1041,20 @@ public final class SocketBridgeServer {
                 return "{\"status\":\"ok\",\"mode\":\"input_connection\"}";
             }
         }
+        View root = getTopRootView();
+        Activity top = sTopActivity.get();
+        if (root == null && top == null) {
+            return err("no_top_window");
+        }
         KeyCharacterMap kcm = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
         KeyEvent[] events = kcm.getEvents(text.toCharArray());
         if (events != null) {
             for (KeyEvent ev : events) {
-                top.dispatchKeyEvent(ev);
+                if (root != null) {
+                    root.dispatchKeyEvent(ev);
+                } else {
+                    top.dispatchKeyEvent(ev);
+                }
             }
             return "{\"status\":\"ok\",\"mode\":\"key_events\"}";
         }
@@ -997,29 +1065,47 @@ public final class SocketBridgeServer {
         if (text == null) {
             return err("text_required");
         }
+        View root = getTopRootView();
         Activity top = sTopActivity.get();
-        if (top == null) {
-            return err("no_top_activity");
-        }
-        ClipboardManager cm = (ClipboardManager) top.getSystemService(Context.CLIPBOARD_SERVICE);
-        if (cm != null) {
-            cm.setPrimaryClip(ClipData.newPlainText("eso", text));
+        Context ctx = top != null ? top : ConnectorPrefs.resolveAppContext();
+        if (ctx != null) {
+            ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("eso", text));
+            }
         }
         long now = SystemClock.uptimeMillis();
-        top.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PASTE, 0));
-        top.dispatchKeyEvent(new KeyEvent(now, now + 15, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_PASTE, 0));
+        KeyEvent kd = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PASTE, 0);
+        KeyEvent ku = new KeyEvent(now, now + 15, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_PASTE, 0);
+        if (root != null) {
+            root.dispatchKeyEvent(kd);
+            root.dispatchKeyEvent(ku);
+        } else if (top != null) {
+            top.dispatchKeyEvent(kd);
+            top.dispatchKeyEvent(ku);
+        } else {
+            return err("no_top_window");
+        }
         return "{\"status\":\"ok\"}";
     }
 
     private static String sendKeyEvent(String arg) throws Exception {
+        View root = getTopRootView();
         Activity top = sTopActivity.get();
-        if (top == null) {
-            return err("no_top_activity");
+        if (root == null && top == null) {
+            return err("no_top_window");
         }
         int code = Integer.parseInt(arg.trim());
         long now = SystemClock.uptimeMillis();
-        top.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0));
-        top.dispatchKeyEvent(new KeyEvent(now, now + 15, KeyEvent.ACTION_UP, code, 0));
+        KeyEvent kd = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0);
+        KeyEvent ku = new KeyEvent(now, now + 15, KeyEvent.ACTION_UP, code, 0);
+        if (root != null) {
+            root.dispatchKeyEvent(kd);
+            root.dispatchKeyEvent(ku);
+        } else {
+            top.dispatchKeyEvent(kd);
+            top.dispatchKeyEvent(ku);
+        }
         return "{\"status\":\"ok\",\"key\":" + code + "}";
     }
 
