@@ -1008,7 +1008,8 @@ public final class SocketBridgeServer {
     }
 
     private static String getClipboardText() throws Exception {
-        Context ctx = resolveUiContext();
+        Activity top = sTopActivity.get();
+        Context ctx = top != null ? top : ConnectorPrefs.resolveAppContext();
         if (ctx == null) {
             return err("no_context");
         }
@@ -1031,7 +1032,8 @@ public final class SocketBridgeServer {
     }
 
     private static String setClipboardText(String text) throws Exception {
-        Context ctx = resolveUiContext();
+        Activity top = sTopActivity.get();
+        Context ctx = top != null ? top : ConnectorPrefs.resolveAppContext();
         if (ctx == null) {
             return err("no_context");
         }
