@@ -226,6 +226,24 @@ public final class SocketBridgeServer {
                 case "NET_CLEAR":
                     NET_RING.clear();
                     return "{\"status\":\"ok\"}";
+                case "BIO_BYPASS": {
+                    String arg = parts.length > 1 ? parts[1].trim().toLowerCase() : "";
+                    if ("on".equals(arg) || "1".equals(arg) || "true".equals(arg)) {
+                        ConnectorHook.setBioBypassOverride(Boolean.TRUE);
+                    } else if ("off".equals(arg) || "0".equals(arg) || "false".equals(arg)) {
+                        ConnectorHook.setBioBypassOverride(Boolean.FALSE);
+                    } else if ("reset".equals(arg) || "auto".equals(arg)) {
+                        ConnectorHook.setBioBypassOverride(null);
+                    } else if (!arg.isEmpty()) {
+                        return err("usage: BIO_BYPASS [on|off|reset]");
+                    }
+                    JSONObject res = new JSONObject();
+                    res.put("status", "ok");
+                    res.put("enabled", ConnectorHook.isBioBypassEnabled());
+                    Boolean ov = ConnectorHook.getBioBypassOverride();
+                    res.put("override", ov != null ? ov : JSONObject.NULL);
+                    return res.toString();
+                }
                 default:
                     return err("unknown_cmd: " + cmd);
             }

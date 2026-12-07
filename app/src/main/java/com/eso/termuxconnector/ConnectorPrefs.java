@@ -12,6 +12,7 @@ public final class ConnectorPrefs {
     public static final String KEY_GBOARD_SPOOF = "eso_conn_gboard_spoof";
     public static final String KEY_NET_SNIFF = "eso_conn_net_sniff";
     public static final String KEY_NO_SECURE = "eso_conn_no_secure";
+    public static final String KEY_BIO_BYPASS = "eso_conn_bio_bypass";
 
     private ConnectorPrefs() {}
 

@@ -5,6 +5,9 @@ import android.content.ContentResolver;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.ServiceInfo;
 import android.os.Bundle;
+import android.os.CancellationSignal;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.MotionEvent;
@@ -20,6 +23,7 @@ import android.webkit.WebViewClient;
 
 import org.json.JSONObject;
 
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.HttpURLConnection;
@@ -28,6 +32,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.concurrent.Executor;
 
 import io.github.libxposed.api.XposedModule;
 
@@ -39,6 +44,35 @@ public class ConnectorHook extends XposedModule {
     private static final String GBOARD_IME = "com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME";
     private static final Map<HttpURLConnection, JSONObject> URL_CONN_HEADERS =
             Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<Object, BiometricState> BIO_STATES =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    private static volatile Boolean bioBypassOverride = null;
+
+    private static final class BiometricState {
+        final Executor executor;
+        final Object callback;
+
+        BiometricState(Executor executor, Object callback) {
+            this.executor = executor;
+            this.callback = callback;
+        }
+    }
+
+    public static void setBioBypassOverride(Boolean enabled) {
+        bioBypassOverride = enabled;
+    }
+
+    public static Boolean getBioBypassOverride() {
+        return bioBypassOverride;
+    }
+
+    public static boolean isBioBypassEnabled() {
+        Boolean ov = bioBypassOverride;
+        if (ov != null) {
+            return ov;
+        }
+        return ConnectorPrefs.isEnabled(null, ConnectorPrefs.KEY_BIO_BYPASS, false);
+    }
 
     public ConnectorHook() {}
 
@@ -61,6 +95,7 @@ public class ConnectorHook extends XposedModule {
         hookAntiFlagSecure();
         hookGboardSpoof();
         hookNetworkSniffer(cl);
+        hookBiometricBypass(cl);
     }
 
     private static String getCurrentProcessName(String fallback) {
@@ -415,5 +450,162 @@ public class ConnectorHook extends XposedModule {
                     respBodyStr,
                     note);
         } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Hooks non-crypto BiometricPrompt.authenticate(...) overloads so automation can
+     * bypass app-level biometric gates (e.g. expo-local-authentication) when enabled,
+     * while leaving CryptoObject/TEE-bound calls untouched.
+     */
+    private void hookBiometricBypass(ClassLoader cl) {
+        hookAndroidXBiometricPrompt(cl);
+        hookFrameworkBiometricPrompt();
+    }
+
+    private void hookAndroidXBiometricPrompt(ClassLoader cl) {
+        try {
+            Class<?> promptCls = Class.forName("androidx.biometric.BiometricPrompt", false, cl);
+            Class<?> callbackCls = Class.forName("androidx.biometric.BiometricPrompt$AuthenticationCallback", false, cl);
+            Class<?> promptInfoCls = Class.forName("androidx.biometric.BiometricPrompt$PromptInfo", false, cl);
+            Class<?> resultCls = Class.forName("androidx.biometric.BiometricPrompt$AuthenticationResult", false, cl);
+
+            for (Constructor<?> ctor : promptCls.getDeclaredConstructors()) {
+                hook(ctor).intercept(chain -> {
+                    Object res = chain.proceed();
+                    try {
+                        Object instance = chain.getThisObject();
+                        List<Object> args = chain.getArgs();
+                        if (instance != null && args != null) {
+                            Executor exec = null;
+                            Object cb = null;
+                            for (Object arg : args) {
+                                if (arg instanceof Executor) {
+                                    exec = (Executor) arg;
+                                } else if (arg != null && callbackCls.isInstance(arg)) {
+                                    cb = arg;
+                                }
+                            }
+                            if (cb != null) {
+                                BIO_STATES.put(instance, new BiometricState(exec, cb));
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                    return res;
+                });
+            }
+
+            Method authMethod = promptCls.getDeclaredMethod("authenticate", promptInfoCls);
+            hook(authMethod).intercept(chain -> {
+                if (!isBioBypassEnabled()) {
+                    return chain.proceed();
+                }
+                BiometricState state = BIO_STATES.get(chain.getThisObject());
+                if (state == null || state.callback == null) {
+                    return chain.proceed();
+                }
+                if (dispatchBiometricSuccess(state.executor, state.callback, resultCls)) {
+                    Log.i(TAG, "Bypassed non-crypto androidx BiometricPrompt.authenticate");
+                    return null;
+                }
+                return chain.proceed();
+            });
+        } catch (ClassNotFoundException ignored) {
+            // App does not bundle androidx.biometric
+        } catch (Throwable t) {
+            Log.w(TAG, "androidx BiometricPrompt hook failed", t);
+        }
+    }
+
+    private void hookFrameworkBiometricPrompt() {
+        try {
+            Class<?> promptCls = Class.forName("android.hardware.biometrics.BiometricPrompt");
+            Class<?> callbackCls = Class.forName("android.hardware.biometrics.BiometricPrompt$AuthenticationCallback");
+            Class<?> resultCls = Class.forName("android.hardware.biometrics.BiometricPrompt$AuthenticationResult");
+
+            Method authMethod = promptCls.getDeclaredMethod(
+                    "authenticate",
+                    CancellationSignal.class,
+                    Executor.class,
+                    callbackCls);
+            hook(authMethod).intercept(chain -> {
+                if (!isBioBypassEnabled()) {
+                    return chain.proceed();
+                }
+                List<Object> args = chain.getArgs();
+                if (args == null || args.size() < 3) {
+                    return chain.proceed();
+                }
+                Executor exec = args.get(1) instanceof Executor ? (Executor) args.get(1) : null;
+                Object cb = args.get(2);
+                if (cb != null && dispatchBiometricSuccess(exec, cb, resultCls)) {
+                    Log.i(TAG, "Bypassed non-crypto framework BiometricPrompt.authenticate");
+                    return null;
+                }
+                return chain.proceed();
+            });
+        } catch (ClassNotFoundException ignored) {
+        } catch (Throwable t) {
+            Log.w(TAG, "framework BiometricPrompt hook failed", t);
+        }
+    }
+
+    private static boolean dispatchBiometricSuccess(Executor executor, Object callback, Class<?> resultCls) {
+        try {
+            Object authResult = buildDummyAuthResult(resultCls);
+            if (authResult == null) {
+                return false;
+            }
+            Method onSucceeded = findMethodRecursive(
+                    callback.getClass(), "onAuthenticationSucceeded", resultCls);
+            if (onSucceeded == null) {
+                return false;
+            }
+            onSucceeded.setAccessible(true);
+            Runnable task = () -> {
+                try {
+                    onSucceeded.invoke(callback, authResult);
+                } catch (Throwable t) {
+                    Log.w(TAG, "onAuthenticationSucceeded invoke failed", t);
+                }
+            };
+            if (executor != null) {
+                executor.execute(task);
+            } else {
+                new Handler(Looper.getMainLooper()).post(task);
+            }
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "dispatchBiometricSuccess failed", t);
+            return false;
+        }
+    }
+
+    private static Object buildDummyAuthResult(Class<?> resultCls) {
+        for (Constructor<?> c : resultCls.getDeclaredConstructors()) {
+            try {
+                c.setAccessible(true);
+                Class<?>[] p = c.getParameterTypes();
+                if (p.length == 0) {
+                    return c.newInstance();
+                } else if (p.length == 1 && !p[0].isPrimitive()) {
+                    return c.newInstance(new Object[]{null});
+                } else if (p.length == 2 && !p[0].isPrimitive() && p[1] == int.class) {
+                    return c.newInstance(null, 2);
+                }
+            } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
+    private static Method findMethodRecursive(Class<?> cls, String name, Class<?>... paramTypes) {
+        Class<?> cur = cls;
+        while (cur != null && cur != Object.class) {
+            try {
+                return cur.getDeclaredMethod(name, paramTypes);
+            } catch (NoSuchMethodException ignored) {
+                cur = cur.getSuperclass();
+            }
+        }
+        return null;
     }
 }
