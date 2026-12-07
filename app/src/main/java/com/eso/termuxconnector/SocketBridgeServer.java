@@ -227,7 +227,7 @@ public final class SocketBridgeServer {
                     NET_RING.clear();
                     return "{\"status\":\"ok\"}";
                 case "BIO_BYPASS": {
-                    String arg = parts.length > 1 ? parts[1].trim().toLowerCase() : "";
+                    String arg = cmdArg.trim().toLowerCase();
                     if ("on".equals(arg) || "1".equals(arg) || "true".equals(arg)) {
                         ConnectorHook.setBioBypassOverride(Boolean.TRUE);
                     } else if ("off".equals(arg) || "0".equals(arg) || "false".equals(arg)) {
