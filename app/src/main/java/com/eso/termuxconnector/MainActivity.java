@@ -50,6 +50,11 @@ public class MainActivity extends Activity {
                     ConnectorPrefs.KEY_NO_SECURE,
                     "Bypass FLAG_SECURE (Per-App)",
                     "Hapus FLAG_SECURE Window & SurfaceView di dalam app target (bebas screenshot/VD)",
+                    true),
+            new ToggleItem(
+                    ConnectorPrefs.KEY_BIO_BYPASS,
+                    "Bypass Biometric / Fingerprint (Per-App)",
+                    "Lewati prompt sidik jari non-crypto di app yang dicentang di scope Vector",
                     true)
     };
 

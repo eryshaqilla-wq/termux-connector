@@ -71,7 +71,7 @@ public class ConnectorHook extends XposedModule {
         if (ov != null) {
             return ov;
         }
-        return ConnectorPrefs.isEnabled(null, ConnectorPrefs.KEY_BIO_BYPASS, false);
+        return ConnectorPrefs.isEnabled(null, ConnectorPrefs.KEY_BIO_BYPASS, true);
     }
 
     public ConnectorHook() {}
