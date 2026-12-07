@@ -241,7 +241,7 @@ public class ConnectorHook extends XposedModule {
                             HttpURLConnection conn = (HttpURLConnection) self;
                             URL u = conn.getURL();
                             SocketBridgeServer.addNetLog(conn.getRequestMethod(),
-                                    u != null ? u.toString() : "", null, "HttpURLConnection");
+                                    u != null ? u.toString() : "", null, null, null, "HttpURLConnection");
                         }
                     }
                 } catch (Throwable ignored) {}
@@ -249,65 +249,116 @@ public class ConnectorHook extends XposedModule {
             });
         } catch (Throwable ignored) {}
 
+        boolean hookedCallServer = false;
         try {
-            Class<?> realCallCls = Class.forName("okhttp3.internal.connection.RealCall", false, cl);
-            Method reqMethod = realCallCls.getDeclaredMethod("request");
-            reqMethod.setAccessible(true);
-            Method execMethod = realCallCls.getDeclaredMethod("execute");
-            hook(execMethod).intercept(chain -> {
+            Class<?> callServerCls = Class.forName("okhttp3.internal.http.CallServerInterceptor", false, cl);
+            Class<?> chainCls = Class.forName("okhttp3.Interceptor$Chain", false, cl);
+            Method intercept = callServerCls.getDeclaredMethod("intercept", chainCls);
+            Method chainReq = chainCls.getMethod("request");
+            hook(intercept).intercept(chain -> {
                 Object resp = chain.proceed();
-                int code = -1;
-                if (resp != null) {
-                    try {
-                        code = (Integer) resp.getClass().getMethod("code").invoke(resp);
-                    } catch (Throwable ignored) {}
-                }
-                logOkHttpCall(chain.getThisObject(), reqMethod, "execute:" + code);
-                return resp;
-            });
-            for (Method m : realCallCls.getDeclaredMethods()) {
-                if ("enqueue".equals(m.getName()) && m.getParameterCount() == 1) {
-                    hook(m).intercept(chain -> {
-                        logOkHttpCall(chain.getThisObject(), reqMethod, "enqueue");
-                        return chain.proceed();
-                    });
-                    break;
-                }
-            }
-        } catch (Throwable ignored) {}
-    }
-
-    private static void logOkHttpCall(Object call, Method reqMethod, String mode) {
-        try {
-            if (call == null || !ConnectorPrefs.isEnabled(null, ConnectorPrefs.KEY_NET_SNIFF, false)) {
-                return;
-            }
-            Object req = reqMethod.invoke(call);
-            if (req != null) {
-                Method mUrl = req.getClass().getMethod("url");
-                Method mMethod = req.getClass().getMethod("method");
-                Object urlObj = mUrl.invoke(req);
-                Object methodObj = mMethod.invoke(req);
-                JSONObject hdrMap = new JSONObject();
                 try {
-                    Method mHeaders = req.getClass().getMethod("headers");
-                    Object hdrs = mHeaders.invoke(req);
-                    if (hdrs != null) {
-                        int sz = (Integer) hdrs.getClass().getMethod("size").invoke(hdrs);
-                        Method mName = hdrs.getClass().getMethod("name", int.class);
-                        Method mVal = hdrs.getClass().getMethod("value", int.class);
-                        for (int i = 0; i < sz; i++) {
-                            hdrMap.put(String.valueOf(mName.invoke(hdrs, i)),
-                                    String.valueOf(mVal.invoke(hdrs, i)));
-                        }
+                    if (ConnectorPrefs.isEnabled(null, ConnectorPrefs.KEY_NET_SNIFF, false)) {
+                        List<Object> args = chain.getArgs();
+                        Object req = (args != null && !args.isEmpty()) ? chainReq.invoke(args.get(0)) : null;
+                        logOkHttpReqResp(req, resp, cl, "OkHttp");
                     }
                 } catch (Throwable ignored) {}
-                SocketBridgeServer.addNetLog(
-                        String.valueOf(methodObj),
-                        String.valueOf(urlObj),
-                        hdrMap,
-                        "OkHttp:" + mode);
+                return resp;
+            });
+            hookedCallServer = true;
+        } catch (Throwable ignored) {}
+
+        if (!hookedCallServer) {
+            try {
+                Class<?> realCallCls = Class.forName("okhttp3.internal.connection.RealCall", false, cl);
+                Method reqMethod = realCallCls.getDeclaredMethod("request");
+                reqMethod.setAccessible(true);
+                Method execMethod = realCallCls.getDeclaredMethod("execute");
+                hook(execMethod).intercept(chain -> {
+                    Object resp = chain.proceed();
+                    try {
+                        if (ConnectorPrefs.isEnabled(null, ConnectorPrefs.KEY_NET_SNIFF, false)) {
+                            Object req = reqMethod.invoke(chain.getThisObject());
+                            logOkHttpReqResp(req, resp, cl, "OkHttp:execute");
+                        }
+                    } catch (Throwable ignored) {}
+                    return resp;
+                });
+                for (Method m : realCallCls.getDeclaredMethods()) {
+                    if ("enqueue".equals(m.getName()) && m.getParameterCount() == 1) {
+                        hook(m).intercept(chain -> {
+                            try {
+                                if (ConnectorPrefs.isEnabled(null, ConnectorPrefs.KEY_NET_SNIFF, false)) {
+                                    Object req = reqMethod.invoke(chain.getThisObject());
+                                    logOkHttpReqResp(req, null, cl, "OkHttp:enqueue");
+                                }
+                            } catch (Throwable ignored) {}
+                            return chain.proceed();
+                        });
+                        break;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void logOkHttpReqResp(Object req, Object resp, ClassLoader cl, String prefix) {
+        try {
+            if (req == null) {
+                return;
             }
+            Object urlObj = req.getClass().getMethod("url").invoke(req);
+            Object methodObj = req.getClass().getMethod("method").invoke(req);
+            JSONObject hdrMap = new JSONObject();
+            try {
+                Object hdrs = req.getClass().getMethod("headers").invoke(req);
+                if (hdrs != null) {
+                    int sz = (Integer) hdrs.getClass().getMethod("size").invoke(hdrs);
+                    Method mName = hdrs.getClass().getMethod("name", int.class);
+                    Method mVal = hdrs.getClass().getMethod("value", int.class);
+                    for (int i = 0; i < sz; i++) {
+                        hdrMap.put(String.valueOf(mName.invoke(hdrs, i)),
+                                String.valueOf(mVal.invoke(hdrs, i)));
+                    }
+                }
+            } catch (Throwable ignored) {}
+
+            String reqBodyStr = null;
+            try {
+                Object body = req.getClass().getMethod("body").invoke(req);
+                if (body != null) {
+                    long len = (Long) body.getClass().getMethod("contentLength").invoke(body);
+                    if (len >= 0 && len <= 65536) {
+                        Class<?> bufCls = Class.forName("okio.Buffer", false, cl);
+                        Object buf = bufCls.getDeclaredConstructor().newInstance();
+                        Class<?> sinkCls = Class.forName("okio.BufferedSink", false, cl);
+                        body.getClass().getMethod("writeTo", sinkCls).invoke(body, buf);
+                        reqBodyStr = String.valueOf(bufCls.getMethod("readUtf8").invoke(buf));
+                    }
+                }
+            } catch (Throwable ignored) {}
+
+            int code = -1;
+            String respBodyStr = null;
+            if (resp != null) {
+                try {
+                    code = (Integer) resp.getClass().getMethod("code").invoke(resp);
+                    Object peeked = resp.getClass().getMethod("peekBody", long.class).invoke(resp, 4096L);
+                    if (peeked != null) {
+                        respBodyStr = String.valueOf(peeked.getClass().getMethod("string").invoke(peeked));
+                    }
+                } catch (Throwable ignored) {}
+            }
+
+            String note = code >= 0 ? (prefix + ":" + code) : prefix;
+            SocketBridgeServer.addNetLog(
+                    String.valueOf(methodObj),
+                    String.valueOf(urlObj),
+                    hdrMap,
+                    reqBodyStr,
+                    respBodyStr,
+                    note);
         } catch (Throwable ignored) {}
     }
 }

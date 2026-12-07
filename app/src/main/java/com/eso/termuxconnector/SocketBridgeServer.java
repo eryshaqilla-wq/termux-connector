@@ -69,7 +69,8 @@ public final class SocketBridgeServer {
         }
     }
 
-    public static void addNetLog(String method, String url, JSONObject headers, String note) {
+    public static void addNetLog(String method, String url, JSONObject headers,
+                                 String reqBody, String respBody, String note) {
         try {
             JSONObject obj = new JSONObject();
             obj.put("ts", System.currentTimeMillis());
@@ -77,6 +78,12 @@ public final class SocketBridgeServer {
             obj.put("url", url);
             if (headers != null && headers.length() > 0) {
                 obj.put("headers", headers);
+            }
+            if (reqBody != null && !reqBody.isEmpty()) {
+                obj.put("req_body", reqBody.length() > 4096 ? reqBody.substring(0, 4096) : reqBody);
+            }
+            if (respBody != null && !respBody.isEmpty()) {
+                obj.put("resp_body", respBody.length() > 4096 ? respBody.substring(0, 4096) : respBody);
             }
             if (note != null && !note.isEmpty()) {
                 obj.put("note", note);
