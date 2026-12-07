@@ -52,7 +52,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class SocketBridgeServer {
 
     private static final String TAG = "TermuxConnector";
-    private static final int MAX_NET_LOGS = 80;
+    private static final int MAX_NET_LOGS = 120;
+    private static final int MAX_BODY_CHARS = 16384;
     private static final int MAX_TOAST_LOGS = 30;
     private static final List<JSONObject> NET_RING =
             Collections.synchronizedList(new LinkedList<>());
@@ -89,10 +90,10 @@ public final class SocketBridgeServer {
                 obj.put("headers", headers);
             }
             if (reqBody != null && !reqBody.isEmpty()) {
-                obj.put("req_body", reqBody.length() > 4096 ? reqBody.substring(0, 4096) : reqBody);
+                obj.put("req_body", reqBody.length() > MAX_BODY_CHARS ? reqBody.substring(0, MAX_BODY_CHARS) : reqBody);
             }
             if (respBody != null && !respBody.isEmpty()) {
-                obj.put("resp_body", respBody.length() > 4096 ? respBody.substring(0, 4096) : respBody);
+                obj.put("resp_body", respBody.length() > MAX_BODY_CHARS ? respBody.substring(0, MAX_BODY_CHARS) : respBody);
             }
             if (note != null && !note.isEmpty()) {
                 obj.put("note", note);
@@ -144,21 +145,33 @@ public final class SocketBridgeServer {
     private static void runLoop(String socketName) {
         try (LocalServerSocket server = new LocalServerSocket(socketName)) {
             while (true) {
-                try (LocalSocket client = server.accept();
-                     BufferedReader in = new BufferedReader(
-                             new InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8));
-                     PrintWriter out = new PrintWriter(
-                             new OutputStreamWriter(client.getOutputStream(), StandardCharsets.UTF_8), true)) {
-                    String line = in.readLine();
-                    if (line != null) {
-                        out.println(handleCommand(line.trim()));
-                    }
-                } catch (Throwable t) {
-                    Log.w(TAG, "Client error on " + socketName, t);
-                }
+                LocalSocket client = server.accept();
+                Thread worker = new Thread(() -> handleClient(client, socketName), "EsoConnClient");
+                worker.setDaemon(true);
+                worker.start();
             }
         } catch (Throwable t) {
             Log.w(TAG, "Socket server failed: " + socketName, t);
+        }
+    }
+
+    private static void handleClient(LocalSocket client, String socketName) {
+        try (LocalSocket c = client;
+             BufferedReader in = new BufferedReader(
+                     new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8));
+             PrintWriter out = new PrintWriter(
+                     new OutputStreamWriter(c.getOutputStream(), StandardCharsets.UTF_8), true)) {
+            String line;
+            while ((line = in.readLine()) != null) {
+                String trimmed = line.trim();
+                if (trimmed.isEmpty()) {
+                    continue;
+                }
+                out.println(handleCommand(trimmed));
+                out.flush();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Client error on " + socketName, t);
         }
     }
 
@@ -193,7 +206,10 @@ public final class SocketBridgeServer {
                 case "FORCE_FOCUS":
                     return runOnMain(() -> focusView(cmdArg));
                 case "VIEW_DUMP":
-                    return runOnMain(SocketBridgeServer::dumpViews);
+                    return runOnMain(() -> dumpViews(false));
+                case "VIEW_INTERACTIVE":
+                case "VIEW_TEXTS":
+                    return runOnMain(() -> dumpViews(true));
                 case "VIEW_SCREENSHOT":
                     return runOnMain(SocketBridgeServer::captureViewScreenshot);
                 case "VIEW_CLICK":
@@ -206,6 +222,12 @@ public final class SocketBridgeServer {
                     return runOnMain(() -> scrollView(cmdArg));
                 case "VIEW_WAIT":
                     return waitView(cmdArg);
+                case "VIEW_WAIT_GONE":
+                    return waitViewGone(cmdArg);
+                case "CLICK_WAIT":
+                    return clickAndWait(cmdArg);
+                case "BATCH":
+                    return runBatch(cmdArg);
                 case "BACK":
                     return runOnMain(() -> {
                         Activity top = sTopActivity.get();
@@ -247,12 +269,18 @@ public final class SocketBridgeServer {
                 case "CLIP_SET":
                     return runOnMain(() -> setClipboardText(cmdArg));
                 case "NET_LOGS": {
+                    String filter = cmdArg.trim().toLowerCase();
                     JSONObject res = new JSONObject();
                     res.put("status", "ok");
                     JSONArray arr = new JSONArray();
                     synchronized (NET_RING) {
                         for (JSONObject item : NET_RING) {
-                            arr.put(item);
+                            if (filter.isEmpty()
+                                    || item.optString("url", "").toLowerCase().contains(filter)
+                                    || item.optString("method", "").toLowerCase().contains(filter)
+                                    || item.optString("note", "").toLowerCase().contains(filter)) {
+                                arr.put(item);
+                            }
                         }
                     }
                     res.put("logs", arr);
@@ -329,6 +357,42 @@ public final class SocketBridgeServer {
                     res.put("status", "ok");
                     res.put("enabled", ConnectorHook.isStealthEnvEnabled());
                     Boolean ov = ConnectorHook.getStealthEnvOverride();
+                    res.put("override", ov != null ? ov : JSONObject.NULL);
+                    return res.toString();
+                }
+                case "NO_ANIM": {
+                    String arg = cmdArg.trim().toLowerCase();
+                    if ("on".equals(arg) || "1".equals(arg) || "true".equals(arg)) {
+                        ConnectorHook.setNoAnimOverride(Boolean.TRUE);
+                    } else if ("off".equals(arg) || "0".equals(arg) || "false".equals(arg)) {
+                        ConnectorHook.setNoAnimOverride(Boolean.FALSE);
+                    } else if ("reset".equals(arg) || "auto".equals(arg)) {
+                        ConnectorHook.setNoAnimOverride(null);
+                    } else if (!arg.isEmpty()) {
+                        return err("usage: NO_ANIM [on|off|reset]");
+                    }
+                    JSONObject res = new JSONObject();
+                    res.put("status", "ok");
+                    res.put("enabled", ConnectorHook.isNoAnimEnabled());
+                    Boolean ov = ConnectorHook.getNoAnimOverride();
+                    res.put("override", ov != null ? ov : JSONObject.NULL);
+                    return res.toString();
+                }
+                case "SSL_UNPIN": {
+                    String arg = cmdArg.trim().toLowerCase();
+                    if ("on".equals(arg) || "1".equals(arg) || "true".equals(arg)) {
+                        ConnectorHook.setSslUnpinOverride(Boolean.TRUE);
+                    } else if ("off".equals(arg) || "0".equals(arg) || "false".equals(arg)) {
+                        ConnectorHook.setSslUnpinOverride(Boolean.FALSE);
+                    } else if ("reset".equals(arg) || "auto".equals(arg)) {
+                        ConnectorHook.setSslUnpinOverride(null);
+                    } else if (!arg.isEmpty()) {
+                        return err("usage: SSL_UNPIN [on|off|reset]");
+                    }
+                    JSONObject res = new JSONObject();
+                    res.put("status", "ok");
+                    res.put("enabled", ConnectorHook.isSslUnpinEnabled());
+                    Boolean ov = ConnectorHook.getSslUnpinOverride();
                     res.put("override", ov != null ? ov : JSONObject.NULL);
                     return res.toString();
                 }
@@ -423,7 +487,7 @@ public final class SocketBridgeServer {
         }
     }
 
-    private static String dumpViews() throws Exception {
+    private static String dumpViews(boolean interactiveOnly) throws Exception {
         List<View> views = collectViews();
         JSONArray arr = new JSONArray();
         int[] loc = new int[2];
@@ -431,15 +495,24 @@ public final class SocketBridgeServer {
             View v = views.get(i);
             String idName = resolveIdName(v);
             String text = (v instanceof TextView) ? String.valueOf(((TextView) v).getText()) : "";
+            CharSequence hintCs = (v instanceof TextView) ? ((TextView) v).getHint() : null;
+            String hint = hintCs != null ? hintCs.toString() : "";
             CharSequence descCs = v.getContentDescription();
             String desc = descCs != null ? descCs.toString() : "";
             boolean clickable = v.isClickable();
             boolean editable = v instanceof EditText;
             boolean isWeb = v instanceof WebView;
             boolean scrollable = v.canScrollVertically(1) || v.canScrollVertically(-1);
-            if (text.isEmpty() && desc.isEmpty() && idName.isEmpty()
-                    && !clickable && !editable && !isWeb && !scrollable) {
-                continue;
+            if (interactiveOnly) {
+                if (text.isEmpty() && hint.isEmpty() && desc.isEmpty()
+                        && !clickable && !editable && !isWeb && !scrollable) {
+                    continue;
+                }
+            } else {
+                if (text.isEmpty() && desc.isEmpty() && idName.isEmpty()
+                        && !clickable && !editable && !isWeb && !scrollable) {
+                    continue;
+                }
             }
             v.getLocationOnScreen(loc);
             JSONObject item = new JSONObject();
@@ -447,6 +520,7 @@ public final class SocketBridgeServer {
             item.put("cls", v.getClass().getSimpleName());
             if (!idName.isEmpty()) item.put("id", idName);
             if (!text.isEmpty()) item.put("text", text);
+            if (!hint.isEmpty()) item.put("hint", hint);
             if (!desc.isEmpty()) item.put("desc", desc);
             item.put("clickable", clickable);
             if (editable) item.put("editable", true);
@@ -589,9 +663,91 @@ public final class SocketBridgeServer {
             if (found != null) {
                 return found;
             }
-            Thread.sleep(60);
+            Thread.sleep(30);
         }
         return err("wait_timeout: " + targetQuery);
+    }
+
+    private static String waitViewGone(String arg) throws Exception {
+        int sep = arg.lastIndexOf('|');
+        String query = arg;
+        long timeoutMs = 5000;
+        if (sep > 0) {
+            query = arg.substring(0, sep).trim();
+            try {
+                timeoutMs = Math.min(30000, Math.max(200, Long.parseLong(arg.substring(sep + 1).trim())));
+            } catch (NumberFormatException ignored) {}
+        }
+        final String targetQuery = query;
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            boolean gone = "1".equals(runOnMain(() ->
+                    findTargetView(collectViews(), targetQuery) == null ? "1" : "0"));
+            if (gone) {
+                JSONObject res = new JSONObject();
+                res.put("status", "ok");
+                res.put("gone", true);
+                return res.toString();
+            }
+            Thread.sleep(30);
+        }
+        return err("wait_gone_timeout: " + targetQuery);
+    }
+
+    private static String clickAndWait(String arg) throws Exception {
+        String[] parts = arg.split("\\|", 3);
+        if (parts.length < 2 || parts[0].trim().isEmpty() || parts[1].trim().isEmpty()) {
+            return err("usage: CLICK_WAIT <clickQuery>|<waitQuery>|[timeoutMs]");
+        }
+        String clickQuery = parts[0].trim();
+        String waitQuery = parts[1].trim();
+        long timeoutMs = 5000;
+        if (parts.length == 3) {
+            try {
+                timeoutMs = Math.min(30000, Math.max(200, Long.parseLong(parts[2].trim())));
+            } catch (NumberFormatException ignored) {}
+        }
+        String clickRes = runOnMain(() -> clickView(clickQuery, false));
+        JSONObject clickJson = new JSONObject(clickRes);
+        if (!"ok".equals(clickJson.optString("status"))) {
+            return clickRes;
+        }
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            String found = runOnMain(() -> {
+                View v = findTargetView(collectViews(), waitQuery);
+                if (v == null) return null;
+                JSONObject res = new JSONObject();
+                res.put("status", "ok");
+                res.put("clicked", true);
+                res.put("found", true);
+                res.put("cls", v.getClass().getSimpleName());
+                return res.toString();
+            });
+            if (found != null) {
+                return found;
+            }
+            Thread.sleep(30);
+        }
+        return err("click_wait_timeout: " + waitQuery);
+    }
+
+    private static String runBatch(String jsonArr) throws Exception {
+        JSONArray cmds = new JSONArray(jsonArr);
+        JSONArray results = new JSONArray();
+        for (int i = 0; i < cmds.length(); i++) {
+            String cmdLine = cmds.optString(i, "").trim();
+            if (cmdLine.isEmpty()) continue;
+            if (cmdLine.toUpperCase().startsWith("BATCH")) {
+                results.put(new JSONObject(err("nested_batch_forbidden")));
+                continue;
+            }
+            results.put(new JSONObject(handleCommand(cmdLine)));
+        }
+        JSONObject res = new JSONObject();
+        res.put("status", "ok");
+        res.put("results", results);
+        return res.toString();
     }
 
     private static WebView findFirstWebView() {

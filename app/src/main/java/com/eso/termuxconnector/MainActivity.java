@@ -75,7 +75,22 @@ public class MainActivity extends Activity {
                     ConnectorPrefs.KEY_WEBVIEW_DEBUG,
                     "Force WebView DevTools Debugging",
                     "Paksa WebView.setWebContentsDebuggingEnabled(true) untuk inspeksi & kontrol akurat",
-                    true)
+                    true),
+            new ToggleItem(
+                    ConnectorPrefs.KEY_NO_ANIM,
+                    "Animasi 0ms Per-App (Turbo)",
+                    "Matikan durasi animasi ValueAnimator khusus di dalam app target agar transisi instan",
+                    true),
+            new ToggleItem(
+                    ConnectorPrefs.KEY_INSTALLER_SPOOF,
+                    "Spoof Installer Play Store",
+                    "Laporkan app target terpasang dari com.android.vending (Play Store)",
+                    true),
+            new ToggleItem(
+                    ConnectorPrefs.KEY_SSL_UNPIN,
+                    "Universal SSL Unpinning (Per-App)",
+                    "Bypass OkHttp CertificatePinner, Conscrypt TrustManager, & WebView SSL error (khusus MITM)",
+                    false)
     };
 
     @Override

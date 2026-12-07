@@ -18,6 +18,9 @@ public final class ConnectorPrefs {
     public static final String KEY_TOAST_CAPTURE = "eso_conn_toast_capture";
     public static final String KEY_STEALTH_ENV = "eso_conn_stealth_env";
     public static final String KEY_WEBVIEW_DEBUG = "eso_conn_webview_debug";
+    public static final String KEY_NO_ANIM = "eso_conn_no_anim";
+    public static final String KEY_SSL_UNPIN = "eso_conn_ssl_unpin";
+    public static final String KEY_INSTALLER_SPOOF = "eso_conn_installer_spoof";
 
     private static final long CACHE_TTL_MS = 1500L;
     private static final ConcurrentHashMap<String, long[]> CACHE = new ConcurrentHashMap<>();

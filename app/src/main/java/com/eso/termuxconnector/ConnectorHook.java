@@ -1,10 +1,12 @@
 package com.eso.termuxconnector;
 
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.ServiceInfo;
+import android.net.http.SslError;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.CancellationSignal;
@@ -23,6 +25,7 @@ import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityManager;
 import android.view.inputmethod.InputMethodInfo;
 import android.view.inputmethod.InputMethodManager;
+import android.webkit.SslErrorHandler;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -62,6 +65,8 @@ public class ConnectorHook extends XposedModule {
     private static volatile Boolean bioBypassOverride = null;
     private static volatile Boolean focusSpoofOverride = null;
     private static volatile Boolean stealthEnvOverride = null;
+    private static volatile Boolean noAnimOverride = null;
+    private static volatile Boolean sslUnpinOverride = null;
 
     private static final class BiometricState {
         final Executor executor;
@@ -121,6 +126,38 @@ public class ConnectorHook extends XposedModule {
         return ConnectorPrefs.isEnabled(null, ConnectorPrefs.KEY_STEALTH_ENV, true);
     }
 
+    public static void setNoAnimOverride(Boolean enabled) {
+        noAnimOverride = enabled;
+    }
+
+    public static Boolean getNoAnimOverride() {
+        return noAnimOverride;
+    }
+
+    public static boolean isNoAnimEnabled() {
+        Boolean ov = noAnimOverride;
+        if (ov != null) {
+            return ov;
+        }
+        return ConnectorPrefs.isEnabled(null, ConnectorPrefs.KEY_NO_ANIM, true);
+    }
+
+    public static void setSslUnpinOverride(Boolean enabled) {
+        sslUnpinOverride = enabled;
+    }
+
+    public static Boolean getSslUnpinOverride() {
+        return sslUnpinOverride;
+    }
+
+    public static boolean isSslUnpinEnabled() {
+        Boolean ov = sslUnpinOverride;
+        if (ov != null) {
+            return ov;
+        }
+        return ConnectorPrefs.isEnabled(null, ConnectorPrefs.KEY_SSL_UNPIN, false);
+    }
+
     public ConnectorHook() {}
 
     @Override
@@ -147,6 +184,9 @@ public class ConnectorHook extends XposedModule {
         hookToastCapture();
         hookStealthEnv();
         hookWebViewDebug();
+        hookNoAnim();
+        hookInstallerSpoof(pkg);
+        hookSslUnpinning(cl);
     }
 
     private static String getCurrentProcessName(String fallback) {
@@ -1008,6 +1048,110 @@ public class ConnectorHook extends XposedModule {
             }
         } catch (Throwable t) {
             Log.w(TAG, "WebView debug hook failed", t);
+        }
+    }
+
+    /**
+     * Forces ValueAnimator duration scale to 0f inside target app only so page
+     * transitions, dialogs, and fades complete instantaneously during automation.
+     */
+    private void hookNoAnim() {
+        try {
+            Method getScale = ValueAnimator.class.getDeclaredMethod("getDurationScale");
+            hook(getScale).intercept(chain -> {
+                if (isNoAnimEnabled()) {
+                    return 0.0f;
+                }
+                return chain.proceed();
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "ValueAnimator.getDurationScale hook failed", t);
+        }
+    }
+
+    /**
+     * Spoofs Play Store installer package name for sideloaded/cloned target apps.
+     */
+    private void hookInstallerSpoof(String selfPkg) {
+        try {
+            Class<?> apmCls = Class.forName("android.app.ApplicationPackageManager", false, getClass().getClassLoader());
+            Method getInst = apmCls.getDeclaredMethod("getInstallerPackageName", String.class);
+            hook(getInst).intercept(chain -> {
+                List<Object> args = chain.getArgs();
+                if (args != null && !args.isEmpty() && selfPkg.equals(args.get(0))
+                        && ConnectorPrefs.isEnabled(null, ConnectorPrefs.KEY_INSTALLER_SPOOF, true)) {
+                    return "com.android.vending";
+                }
+                return chain.proceed();
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "Installer spoof hook failed", t);
+        }
+    }
+
+    /**
+     * Optional per-app SSL unpinning (OkHttp CertificatePinner, Conscrypt TrustManagerImpl,
+     * and WebView onReceivedSslError) for MITM / UID_PROXY inspection.
+     */
+    private void hookSslUnpinning(ClassLoader cl) {
+        try {
+            Class<?> pinnerCls = Class.forName("okhttp3.CertificatePinner", false, cl);
+            for (Method m : pinnerCls.getDeclaredMethods()) {
+                if ("check".equals(m.getName()) || "check$okhttp".equals(m.getName())) {
+                    hook(m).intercept(chain -> {
+                        if (isSslUnpinEnabled()) {
+                            return null;
+                        }
+                        return chain.proceed();
+                    });
+                }
+            }
+        } catch (ClassNotFoundException ignored) {
+        } catch (Throwable t) {
+            Log.w(TAG, "OkHttp CertificatePinner unpin hook failed", t);
+        }
+
+        try {
+            Class<?> tmCls = Class.forName("com.android.org.conscrypt.TrustManagerImpl", false, cl);
+            for (Method m : tmCls.getDeclaredMethods()) {
+                if ("verifyChain".equals(m.getName()) && m.getReturnType() == List.class) {
+                    hook(m).intercept(chain -> {
+                        if (isSslUnpinEnabled()) {
+                            List<Object> args = chain.getArgs();
+                            if (args != null && !args.isEmpty() && args.get(0) instanceof List) {
+                                return args.get(0);
+                            }
+                        }
+                        return chain.proceed();
+                    });
+                } else if ("checkTrustedRecursive".equals(m.getName()) && m.getReturnType() == List.class) {
+                    hook(m).intercept(chain -> {
+                        if (isSslUnpinEnabled()) {
+                            return Collections.emptyList();
+                        }
+                        return chain.proceed();
+                    });
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Conscrypt TrustManagerImpl unpin hook failed", t);
+        }
+
+        try {
+            Method onSslErr = WebViewClient.class.getDeclaredMethod(
+                    "onReceivedSslError", WebView.class, SslErrorHandler.class, SslError.class);
+            hook(onSslErr).intercept(chain -> {
+                if (isSslUnpinEnabled()) {
+                    List<Object> args = chain.getArgs();
+                    if (args != null && args.size() >= 2 && args.get(1) instanceof SslErrorHandler) {
+                        ((SslErrorHandler) args.get(1)).proceed();
+                        return null;
+                    }
+                }
+                return chain.proceed();
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "WebViewClient.onReceivedSslError hook failed", t);
         }
     }
 }
