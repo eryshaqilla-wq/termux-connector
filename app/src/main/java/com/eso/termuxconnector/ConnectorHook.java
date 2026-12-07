@@ -14,6 +14,9 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodInfo;
 import android.view.inputmethod.InputMethodManager;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
 
 import org.json.JSONObject;
 
@@ -21,7 +24,10 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.WeakHashMap;
 
 import io.github.libxposed.api.XposedModule;
 
@@ -31,6 +37,8 @@ public class ConnectorHook extends XposedModule {
     private static final String TERMUX_PKG = "com.termux";
     private static final String GBOARD_PKG = "com.google.android.inputmethod.latin";
     private static final String GBOARD_IME = "com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME";
+    private static final Map<HttpURLConnection, JSONObject> URL_CONN_HEADERS =
+            Collections.synchronizedMap(new WeakHashMap<>());
 
     public ConnectorHook() {}
 
@@ -232,6 +240,22 @@ public class ConnectorHook extends XposedModule {
 
     private void hookNetworkSniffer(ClassLoader cl) {
         try {
+            Method setProp = HttpURLConnection.class.getMethod("setRequestProperty", String.class, String.class);
+            hook(setProp).intercept(chain -> {
+                try {
+                    if (ConnectorPrefs.isEnabled(null, ConnectorPrefs.KEY_NET_SNIFF, false)) {
+                        Object self = chain.getThisObject();
+                        List<Object> args = chain.getArgs();
+                        if (self instanceof HttpURLConnection && args != null && args.size() >= 2) {
+                            HttpURLConnection conn = (HttpURLConnection) self;
+                            JSONObject hdrs = URL_CONN_HEADERS.computeIfAbsent(conn, k -> new JSONObject());
+                            hdrs.put(String.valueOf(args.get(0)), String.valueOf(args.get(1)));
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                return chain.proceed();
+            });
+
             Method getIn = HttpURLConnection.class.getMethod("getInputStream");
             hook(getIn).intercept(chain -> {
                 try {
@@ -240,8 +264,39 @@ public class ConnectorHook extends XposedModule {
                         if (self instanceof HttpURLConnection) {
                             HttpURLConnection conn = (HttpURLConnection) self;
                             URL u = conn.getURL();
+                            int code = -1;
+                            try { code = conn.getResponseCode(); } catch (Throwable ignored) {}
+                            JSONObject hdrs = URL_CONN_HEADERS.remove(conn);
                             SocketBridgeServer.addNetLog(conn.getRequestMethod(),
-                                    u != null ? u.toString() : "", null, null, null, "HttpURLConnection");
+                                    u != null ? u.toString() : "", hdrs, null, null,
+                                    code >= 0 ? ("HttpURLConnection:" + code) : "HttpURLConnection");
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                return chain.proceed();
+            });
+        } catch (Throwable ignored) {}
+
+        try {
+            Method shouldIntercept = WebViewClient.class.getDeclaredMethod(
+                    "shouldInterceptRequest", WebView.class, WebResourceRequest.class);
+            hook(shouldIntercept).intercept(chain -> {
+                try {
+                    if (ConnectorPrefs.isEnabled(null, ConnectorPrefs.KEY_NET_SNIFF, false)) {
+                        List<Object> args = chain.getArgs();
+                        if (args != null && args.size() >= 2 && args.get(1) instanceof WebResourceRequest) {
+                            WebResourceRequest req = (WebResourceRequest) args.get(1);
+                            JSONObject hdrs = new JSONObject();
+                            Map<String, String> rHeaders = req.getRequestHeaders();
+                            if (rHeaders != null) {
+                                for (Map.Entry<String, String> e : rHeaders.entrySet()) {
+                                    hdrs.put(e.getKey(), e.getValue());
+                                }
+                            }
+                            SocketBridgeServer.addNetLog(
+                                    req.getMethod(),
+                                    req.getUrl() != null ? req.getUrl().toString() : "",
+                                    hdrs, null, null, "WebView");
                         }
                     }
                 } catch (Throwable ignored) {}

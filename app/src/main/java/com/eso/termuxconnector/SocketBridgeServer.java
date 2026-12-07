@@ -6,12 +6,15 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.util.Base64;
 import android.util.Log;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
@@ -30,6 +33,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
@@ -162,6 +166,8 @@ public final class SocketBridgeServer {
                     return runOnMain(() -> focusView(cmdArg));
                 case "VIEW_DUMP":
                     return runOnMain(SocketBridgeServer::dumpViews);
+                case "VIEW_SCREENSHOT":
+                    return runOnMain(SocketBridgeServer::captureViewScreenshot);
                 case "VIEW_CLICK":
                     return runOnMain(() -> clickView(cmdArg, false));
                 case "VIEW_LONG_CLICK":
@@ -790,6 +796,32 @@ public final class SocketBridgeServer {
         res.put("status", "ok");
         res.put("focused", ok);
         res.put("cls", target.getClass().getSimpleName());
+        return res.toString();
+    }
+
+    private static String captureViewScreenshot() throws Exception {
+        Activity top = sTopActivity.get();
+        if (top == null || top.getWindow() == null) {
+            return err("no_top_activity");
+        }
+        View decor = top.getWindow().getDecorView();
+        int w = decor.getWidth();
+        int h = decor.getHeight();
+        if (w <= 0 || h <= 0) {
+            return err("zero_bounds");
+        }
+        Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bmp);
+        decor.draw(canvas);
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        bmp.compress(Bitmap.CompressFormat.PNG, 90, baos);
+        bmp.recycle();
+        String b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+        JSONObject res = new JSONObject();
+        res.put("status", "ok");
+        res.put("w", w);
+        res.put("h", h);
+        res.put("b64", b64);
         return res.toString();
     }
 

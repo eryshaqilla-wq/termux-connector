@@ -116,7 +116,7 @@ public class MainActivity extends Activity {
         TextView guide = new TextView(this);
         guide.setText("\nPerintah Socket (\\0eso_conn_<pkg>):\n"
                 + "  PING | TOP_ACTIVITY | GET_INTENT | BACK\n"
-                + "  VIEW_DUMP | VIEW_WAIT <id|teks> [ms]\n"
+                + "  VIEW_DUMP | VIEW_SCREENSHOT | VIEW_WAIT <id|teks> [ms]\n"
                 + "  VIEW_CLICK / VIEW_LONG_CLICK <idx|id|teks>\n"
                 + "  VIEW_SET_TEXT <idx|id>|<teks> | FORCE_FOCUS\n"
                 + "  VIEW_SCROLL [idx|id] <down|up>\n"
