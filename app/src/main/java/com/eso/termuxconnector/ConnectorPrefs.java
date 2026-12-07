@@ -4,6 +4,7 @@ import android.content.Context;
 import android.provider.Settings;
 
 import java.lang.reflect.Method;
+import java.util.concurrent.ConcurrentHashMap;
 
 public final class ConnectorPrefs {
 
@@ -17,6 +18,9 @@ public final class ConnectorPrefs {
     public static final String KEY_TOAST_CAPTURE = "eso_conn_toast_capture";
     public static final String KEY_STEALTH_ENV = "eso_conn_stealth_env";
     public static final String KEY_WEBVIEW_DEBUG = "eso_conn_webview_debug";
+
+    private static final long CACHE_TTL_MS = 1500L;
+    private static final ConcurrentHashMap<String, long[]> CACHE = new ConcurrentHashMap<>();
 
     private ConnectorPrefs() {}
 
@@ -33,13 +37,20 @@ public final class ConnectorPrefs {
     }
 
     public static boolean isEnabled(Context ctx, String key, boolean defaultValue) {
+        long now = System.currentTimeMillis();
+        long[] entry = CACHE.get(key);
+        if (entry != null && (now - entry[1]) < CACHE_TTL_MS) {
+            return entry[0] == 1L;
+        }
         Context target = ctx != null ? ctx : resolveAppContext();
         if (target == null) {
             return defaultValue;
         }
         try {
             int def = defaultValue ? 1 : 0;
-            return Settings.Global.getInt(target.getContentResolver(), key, def) == 1;
+            boolean val = Settings.Global.getInt(target.getContentResolver(), key, def) == 1;
+            CACHE.put(key, new long[]{val ? 1L : 0L, now});
+            return val;
         } catch (Throwable ignored) {
             return defaultValue;
         }

@@ -896,11 +896,10 @@ public class ConnectorHook extends XposedModule {
         try {
             Method fileExists = File.class.getDeclaredMethod("exists");
             hook(fileExists).intercept(chain -> {
-                if (isStealthEnvEnabled()) {
-                    Object self = chain.getThisObject();
-                    if (self instanceof File && isRootIndicatorPath(((File) self).getPath())) {
-                        return Boolean.FALSE;
-                    }
+                Object self = chain.getThisObject();
+                if (self instanceof File && isRootIndicatorPath(((File) self).getPath())
+                        && isStealthEnvEnabled()) {
+                    return Boolean.FALSE;
                 }
                 return chain.proceed();
             });
@@ -928,7 +927,7 @@ public class ConnectorHook extends XposedModule {
         try {
             Method getInt2 = settingsCls.getDeclaredMethod("getInt", ContentResolver.class, String.class);
             hook(getInt2).intercept(chain -> {
-                if (isStealthEnvEnabled() && isHiddenDevSettingKey(chain.getArgs())) {
+                if (isHiddenDevSettingKey(chain.getArgs()) && isStealthEnvEnabled()) {
                     return 0;
                 }
                 return chain.proceed();
@@ -938,7 +937,7 @@ public class ConnectorHook extends XposedModule {
         try {
             Method getInt3 = settingsCls.getDeclaredMethod("getInt", ContentResolver.class, String.class, int.class);
             hook(getInt3).intercept(chain -> {
-                if (isStealthEnvEnabled() && isHiddenDevSettingKey(chain.getArgs())) {
+                if (isHiddenDevSettingKey(chain.getArgs()) && isStealthEnvEnabled()) {
                     return 0;
                 }
                 return chain.proceed();
@@ -948,7 +947,7 @@ public class ConnectorHook extends XposedModule {
         try {
             Method getStr = settingsCls.getDeclaredMethod("getString", ContentResolver.class, String.class);
             hook(getStr).intercept(chain -> {
-                if (isStealthEnvEnabled() && isHiddenDevSettingKey(chain.getArgs())) {
+                if (isHiddenDevSettingKey(chain.getArgs()) && isStealthEnvEnabled()) {
                     return "0";
                 }
                 return chain.proceed();
