@@ -128,15 +128,9 @@ public final class SocketBridgeServer {
             if (!ConnectorPrefs.isEnabled(null, ConnectorPrefs.KEY_ENABLED, true)) {
                 return err("connector_disabled");
             }
-            String cmd;
-            String arg = "";
             int sp = raw.indexOf(' ');
-            if (sp > 0) {
-                cmd = raw.substring(0, sp).toUpperCase();
-                arg = raw.substring(sp + 1).trim();
-            } else {
-                cmd = raw.toUpperCase();
-            }
+            String cmd = (sp > 0) ? raw.substring(0, sp).toUpperCase() : raw.toUpperCase();
+            final String cmdArg = (sp > 0) ? raw.substring(sp + 1).trim() : "";
 
             switch (cmd) {
                 case "PING": {
@@ -158,19 +152,19 @@ public final class SocketBridgeServer {
                 case "GET_INTENT":
                     return runOnMain(SocketBridgeServer::dumpTopIntent);
                 case "FORCE_FOCUS":
-                    return runOnMain(() -> focusView(arg));
+                    return runOnMain(() -> focusView(cmdArg));
                 case "VIEW_DUMP":
                     return runOnMain(SocketBridgeServer::dumpViews);
                 case "VIEW_CLICK":
-                    return runOnMain(() -> clickView(arg, false));
+                    return runOnMain(() -> clickView(cmdArg, false));
                 case "VIEW_LONG_CLICK":
-                    return runOnMain(() -> clickView(arg, true));
+                    return runOnMain(() -> clickView(cmdArg, true));
                 case "VIEW_SET_TEXT":
-                    return runOnMain(() -> setViewText(arg));
+                    return runOnMain(() -> setViewText(cmdArg));
                 case "VIEW_SCROLL":
-                    return runOnMain(() -> scrollView(arg));
+                    return runOnMain(() -> scrollView(cmdArg));
                 case "VIEW_WAIT":
-                    return waitView(arg);
+                    return waitView(cmdArg);
                 case "BACK":
                     return runOnMain(() -> {
                         Activity top = sTopActivity.get();
@@ -181,29 +175,29 @@ public final class SocketBridgeServer {
                 case "WEBVIEW_INFO":
                     return runOnMain(SocketBridgeServer::getWebViewInfo);
                 case "WEBVIEW_EVAL":
-                    return evalWebView(arg);
+                    return evalWebView(cmdArg);
                 case "WEBVIEW_LOAD":
-                    return runOnMain(() -> loadWebViewUrl(arg));
+                    return runOnMain(() -> loadWebViewUrl(cmdArg));
                 case "WEBVIEW_COOKIES":
-                    return runOnMain(() -> getWebViewCookies(arg));
+                    return runOnMain(() -> getWebViewCookies(cmdArg));
                 case "START_ACTIVITY":
-                    return startInternalActivity(arg);
+                    return startInternalActivity(cmdArg);
                 case "OPEN_URI":
-                    return openUri(arg);
+                    return openUri(cmdArg);
                 case "TOUCH":
-                    return runOnMain(() -> dispatchTap(arg));
+                    return runOnMain(() -> dispatchTap(cmdArg));
                 case "SWIPE":
-                    return dispatchSwipe(arg);
+                    return dispatchSwipe(cmdArg);
                 case "INPUT_TEXT":
-                    return runOnMain(() -> inputTextFocused(arg));
+                    return runOnMain(() -> inputTextFocused(cmdArg));
                 case "PASTE":
-                    return runOnMain(() -> pasteTextFocused(arg));
+                    return runOnMain(() -> pasteTextFocused(cmdArg));
                 case "KEY_EVENT":
-                    return runOnMain(() -> sendKeyEvent(arg));
+                    return runOnMain(() -> sendKeyEvent(cmdArg));
                 case "PREFS_GET":
-                    return readPrefs(arg);
+                    return readPrefs(cmdArg);
                 case "PREFS_SET":
-                    return writePrefs(arg);
+                    return writePrefs(cmdArg);
                 case "NET_LOGS": {
                     JSONObject res = new JSONObject();
                     res.put("status", "ok");
