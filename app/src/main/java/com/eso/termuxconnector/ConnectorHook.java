@@ -6,7 +6,15 @@ import android.content.ContentResolver;
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.ServiceInfo;
+import android.database.Cursor;
+import android.database.MatrixCursor;
+import android.graphics.Canvas;
+import android.graphics.Matrix;
+import android.graphics.Paint;
+import android.media.MediaDrm;
+import android.net.Uri;
 import android.net.http.SslError;
+import android.net.wifi.WifiInfo;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.CancellationSignal;
@@ -14,6 +22,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.Settings;
+import android.telephony.TelephonyManager;
 import android.util.Log;
 import android.view.MotionEvent;
 import android.view.SurfaceView;
@@ -27,11 +36,13 @@ import android.view.inputmethod.InputMethodInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.SslErrorHandler;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
@@ -39,8 +50,11 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.HttpURLConnection;
+import java.net.NetworkInterface;
 import java.net.URL;
+import java.util.ArrayDeque;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
@@ -67,6 +81,9 @@ public class ConnectorHook extends XposedModule {
     private static volatile Boolean stealthEnvOverride = null;
     private static volatile Boolean noAnimOverride = null;
     private static volatile Boolean sslUnpinOverride = null;
+    private static volatile boolean canvasSniffEnabled = false;
+    private static final int MAX_CANVAS_LOGS = 150;
+    private static final Deque<JSONObject> CANVAS_LOGS = new ArrayDeque<>();
 
     private static final class BiometricState {
         final Executor executor;
@@ -187,6 +204,8 @@ public class ConnectorHook extends XposedModule {
         hookNoAnim();
         hookInstallerSpoof(pkg);
         hookSslUnpinning(cl);
+        hookCanvasTextSniffer();
+        hookDeviceFaker(cl, pkg);
     }
 
     private static String getCurrentProcessName(String fallback) {
@@ -997,8 +1016,14 @@ public class ConnectorHook extends XposedModule {
         try {
             Method getStr = settingsCls.getDeclaredMethod("getString", ContentResolver.class, String.class);
             hook(getStr).intercept(chain -> {
-                if (isHiddenDevSettingKey(chain.getArgs()) && isStealthEnvEnabled()) {
+                List<Object> args = chain.getArgs();
+                if (isHiddenDevSettingKey(args) && isStealthEnvEnabled()) {
                     return "0";
+                }
+                if (settingsCls == Settings.Secure.class && args != null && args.size() >= 2
+                        && Settings.Secure.ANDROID_ID.equals(args.get(1))
+                        && DeviceFaker.isEnabled()) {
+                    return DeviceFaker.getActiveProfile(null).androidId;
                 }
                 return chain.proceed();
             });
@@ -1153,5 +1178,356 @@ public class ConnectorHook extends XposedModule {
         } catch (Throwable t) {
             Log.w(TAG, "WebViewClient.onReceivedSslError hook failed", t);
         }
+    }
+
+    public static void setCanvasSniffEnabled(boolean enabled) {
+        canvasSniffEnabled = enabled;
+    }
+
+    public static boolean isCanvasSniffEnabled() {
+        return canvasSniffEnabled;
+    }
+
+    public static void clearCanvasLogs() {
+        synchronized (CANVAS_LOGS) {
+            CANVAS_LOGS.clear();
+        }
+    }
+
+    public static JSONArray dumpCanvasLogs() {
+        JSONArray arr = new JSONArray();
+        synchronized (CANVAS_LOGS) {
+            for (JSONObject obj : CANVAS_LOGS) {
+                arr.put(obj);
+            }
+        }
+        return arr;
+    }
+
+    private static void recordCanvasText(Canvas canvas, String text, float x, float y) {
+        if (!canvasSniffEnabled || text == null) {
+            return;
+        }
+        String trimmed = text.trim();
+        if (trimmed.isEmpty()) {
+            return;
+        }
+        float absX = x;
+        float absY = y;
+        try {
+            if (canvas != null) {
+                Matrix m = canvas.getMatrix();
+                float[] pts = new float[]{x, y};
+                m.mapPoints(pts);
+                absX = pts[0];
+                absY = pts[1];
+            }
+        } catch (Throwable ignored) {}
+
+        long now = System.currentTimeMillis();
+        int rx = Math.round(absX);
+        int ry = Math.round(absY);
+        synchronized (CANVAS_LOGS) {
+            JSONObject last = CANVAS_LOGS.peekLast();
+            if (last != null
+                    && trimmed.equals(last.optString("text"))
+                    && Math.abs(last.optInt("x") - rx) <= 4
+                    && Math.abs(last.optInt("y") - ry) <= 4
+                    && (now - last.optLong("ts")) < 350) {
+                return;
+            }
+            try {
+                JSONObject item = new JSONObject();
+                item.put("text", trimmed);
+                item.put("x", rx);
+                item.put("y", ry);
+                item.put("ts", now);
+                if (CANVAS_LOGS.size() >= MAX_CANVAS_LOGS) {
+                    CANVAS_LOGS.removeFirst();
+                }
+                CANVAS_LOGS.addLast(item);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    /**
+     * On-demand Canvas / Custom-View text & coordinate sniffer (zero overhead when disabled).
+     */
+    private void hookCanvasTextSniffer() {
+        Class<?>[] targetClasses;
+        try {
+            Class<?> baseRec = Class.forName("android.graphics.BaseRecordingCanvas");
+            targetClasses = new Class<?>[]{Canvas.class, baseRec};
+        } catch (Throwable ignored) {
+            targetClasses = new Class<?>[]{Canvas.class};
+        }
+
+        for (Class<?> cls : targetClasses) {
+            try {
+                Method mStr = cls.getDeclaredMethod(
+                        "drawText", String.class, float.class, float.class, Paint.class);
+                hook(mStr).intercept(chain -> {
+                    if (canvasSniffEnabled) {
+                        try {
+                            List<Object> args = chain.getArgs();
+                            Object self = chain.getThisObject();
+                            Canvas c = self instanceof Canvas ? (Canvas) self : null;
+                            recordCanvasText(c, (String) args.get(0),
+                                    (Float) args.get(1), (Float) args.get(2));
+                        } catch (Throwable ignored) {}
+                    }
+                    return chain.proceed();
+                });
+            } catch (Throwable ignored) {}
+
+            try {
+                Method mCs = cls.getDeclaredMethod(
+                        "drawText", CharSequence.class, int.class, int.class,
+                        float.class, float.class, Paint.class);
+                hook(mCs).intercept(chain -> {
+                    if (canvasSniffEnabled) {
+                        try {
+                            List<Object> args = chain.getArgs();
+                            CharSequence cs = (CharSequence) args.get(0);
+                            int start = (Integer) args.get(1);
+                            int end = (Integer) args.get(2);
+                            if (cs != null && start >= 0 && end <= cs.length() && start < end) {
+                                Object self = chain.getThisObject();
+                                Canvas c = self instanceof Canvas ? (Canvas) self : null;
+                                recordCanvasText(c, cs.subSequence(start, end).toString(),
+                                        (Float) args.get(3), (Float) args.get(4));
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                    return chain.proceed();
+                });
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    public static void applySpoofedBuildFields(DeviceFaker.Profile p) {
+        if (p == null) {
+            return;
+        }
+        setStaticBuildField("BRAND", p.brand);
+        setStaticBuildField("MANUFACTURER", p.manufacturer);
+        setStaticBuildField("MODEL", p.model);
+        setStaticBuildField("DEVICE", p.device);
+        setStaticBuildField("PRODUCT", p.product);
+        setStaticBuildField("HARDWARE", p.hardware);
+        setStaticBuildField("ID", p.buildId);
+        setStaticBuildField("FINGERPRINT", p.fingerprint);
+    }
+
+    private static void setStaticBuildField(String name, String value) {
+        if (value == null || value.isEmpty()) {
+            return;
+        }
+        try {
+            Field f = Build.class.getDeclaredField(name);
+            f.setAccessible(true);
+            f.set(null, value);
+        } catch (Throwable ignored) {}
+    }
+
+    private void hookDeviceFaker(ClassLoader cl, String pkg) {
+        if (DeviceFaker.isEnabled()) {
+            applySpoofedBuildFields(DeviceFaker.getActiveProfile(pkg));
+        }
+
+        // 1. Settings.Secure.getStringForUser (ANDROID_ID)
+        try {
+            Method m = Settings.Secure.class.getDeclaredMethod(
+                    "getStringForUser", ContentResolver.class, String.class, int.class);
+            hook(m).intercept(chain -> {
+                List<Object> args = chain.getArgs();
+                if (args != null && args.size() >= 2
+                        && Settings.Secure.ANDROID_ID.equals(args.get(1))
+                        && DeviceFaker.isEnabled()) {
+                    return DeviceFaker.getActiveProfile(pkg).androidId;
+                }
+                return chain.proceed();
+            });
+        } catch (Throwable ignored) {}
+
+        // 2. MediaDrm Device Unique ID
+        try {
+            Method getPropBytes = MediaDrm.class.getDeclaredMethod("getPropertyByteArray", String.class);
+            hook(getPropBytes).intercept(chain -> {
+                List<Object> args = chain.getArgs();
+                if (args != null && !args.isEmpty()
+                        && MediaDrm.PROPERTY_DEVICE_UNIQUE_ID.equals(args.get(0))
+                        && DeviceFaker.isEnabled()) {
+                    return DeviceFaker.getActiveProfile(pkg).drmId;
+                }
+                return chain.proceed();
+            });
+        } catch (Throwable ignored) {}
+
+        // 3. SystemProperties.get
+        try {
+            Class<?> spCls = Class.forName("android.os.SystemProperties");
+            for (Method m : spCls.getDeclaredMethods()) {
+                if ("get".equals(m.getName()) && m.getReturnType() == String.class
+                        && m.getParameterCount() >= 1
+                        && String.class.equals(m.getParameterTypes()[0])) {
+                    hook(m).intercept(chain -> {
+                        if (DeviceFaker.isEnabled()) {
+                            List<Object> args = chain.getArgs();
+                            String key = args != null && !args.isEmpty() && args.get(0) instanceof String
+                                    ? (String) args.get(0) : "";
+                            DeviceFaker.Profile p = DeviceFaker.getActiveProfile(pkg);
+                            switch (key) {
+                                case "ro.product.model":
+                                case "ro.product.vendor.model":
+                                case "ro.product.odm.model":
+                                    return p.model;
+                                case "ro.product.brand":
+                                case "ro.product.vendor.brand":
+                                    return p.brand;
+                                case "ro.product.manufacturer":
+                                case "ro.product.vendor.manufacturer":
+                                    return p.manufacturer;
+                                case "ro.product.device":
+                                case "ro.product.vendor.device":
+                                    return p.device;
+                                case "ro.product.name":
+                                case "ro.product.vendor.name":
+                                    return p.product;
+                                case "ro.build.fingerprint":
+                                case "ro.vendor.build.fingerprint":
+                                    return p.fingerprint;
+                                case "ro.build.id":
+                                    return p.buildId;
+                                case "ro.hardware":
+                                    return p.hardware;
+                                default:
+                                    break;
+                            }
+                        }
+                        return chain.proceed();
+                    });
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        // 4. Google Advertising ID (GAID)
+        try {
+            Class<?> adInfoCls = Class.forName(
+                    "com.google.android.gms.ads.identifier.AdvertisingIdClient$Info", false, cl);
+            Method getId = adInfoCls.getDeclaredMethod("getId");
+            hook(getId).intercept(chain -> {
+                if (DeviceFaker.isEnabled()) {
+                    return DeviceFaker.getActiveProfile(pkg).gaid;
+                }
+                return chain.proceed();
+            });
+        } catch (ClassNotFoundException ignored) {
+        } catch (Throwable ignored) {}
+
+        // 5. WifiInfo & NetworkInterface MAC
+        try {
+            for (String mName : new String[]{"getMacAddress", "getSSID", "getBSSID"}) {
+                try {
+                    Method m = WifiInfo.class.getDeclaredMethod(mName);
+                    hook(m).intercept(chain -> {
+                        if (DeviceFaker.isEnabled()) {
+                            DeviceFaker.Profile p = DeviceFaker.getActiveProfile(pkg);
+                            if ("getMacAddress".equals(mName)) {
+                                return p.mac;
+                            }
+                            if ("getSSID".equals(mName)) {
+                                return "\"" + p.ssid + "\"";
+                            }
+                            return p.bssid;
+                        }
+                        return chain.proceed();
+                    });
+                } catch (Throwable ignored) {}
+            }
+
+            Method getHw = NetworkInterface.class.getDeclaredMethod("getHardwareAddress");
+            hook(getHw).intercept(chain -> {
+                if (DeviceFaker.isEnabled()) {
+                    Object self = chain.getThisObject();
+                    if (self instanceof NetworkInterface) {
+                        String ifName = ((NetworkInterface) self).getName();
+                        if (ifName != null && (ifName.startsWith("wlan") || ifName.startsWith("eth"))) {
+                            String[] parts = DeviceFaker.getActiveProfile(pkg).mac.split(":");
+                            if (parts.length == 6) {
+                                byte[] macBytes = new byte[6];
+                                for (int i = 0; i < 6; i++) {
+                                    macBytes[i] = (byte) Integer.parseInt(parts[i], 16);
+                                }
+                                return macBytes;
+                            }
+                        }
+                    }
+                }
+                return chain.proceed();
+            });
+        } catch (Throwable ignored) {}
+
+        // 6. TelephonyManager (IMEI / Operator)
+        try {
+            for (Method m : TelephonyManager.class.getDeclaredMethods()) {
+                String n = m.getName();
+                if (("getImei".equals(n) || "getDeviceId".equals(n)
+                        || "getSimOperatorName".equals(n) || "getNetworkOperatorName".equals(n)
+                        || "getSimOperator".equals(n) || "getNetworkOperator".equals(n))
+                        && m.getReturnType() == String.class) {
+                    hook(m).intercept(chain -> {
+                        if (DeviceFaker.isEnabled()) {
+                            DeviceFaker.Profile p = DeviceFaker.getActiveProfile(pkg);
+                            if ("getImei".equals(n) || "getDeviceId".equals(n)) {
+                                return p.imei;
+                            }
+                            if ("getSimOperatorName".equals(n) || "getNetworkOperatorName".equals(n)) {
+                                return p.operatorName;
+                            }
+                            return p.operatorCode;
+                        }
+                        return chain.proceed();
+                    });
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        // 7. GSF ID (content://com.google.android.gsf.gservices)
+        try {
+            Method query = ContentResolver.class.getDeclaredMethod(
+                    "query", Uri.class, String[].class, String.class, String[].class, String.class);
+            hook(query).intercept(chain -> {
+                if (DeviceFaker.isEnabled()) {
+                    List<Object> args = chain.getArgs();
+                    if (args != null && args.size() >= 4 && args.get(0) instanceof Uri) {
+                        Uri uri = (Uri) args.get(0);
+                        if ("com.google.android.gsf.gservices".equals(uri.getAuthority())
+                                && args.get(3) instanceof String[]) {
+                            String[] selArgs = (String[]) args.get(3);
+                            for (String sa : selArgs) {
+                                if ("android_id".equals(sa)) {
+                                    MatrixCursor mc = new MatrixCursor(new String[]{"key", "value"});
+                                    mc.addRow(new Object[]{"android_id", DeviceFaker.getActiveProfile(pkg).gsfId});
+                                    return mc;
+                                }
+                            }
+                        }
+                    }
+                }
+                return chain.proceed();
+            });
+        } catch (Throwable ignored) {}
+
+        // 8. WebSettings User-Agent
+        try {
+            Method getDefUa = WebSettings.class.getDeclaredMethod("getDefaultUserAgent", Context.class);
+            hook(getDefUa).intercept(chain -> {
+                if (DeviceFaker.isEnabled()) {
+                    return DeviceFaker.getActiveProfile(pkg).userAgent;
+                }
+                return chain.proceed();
+            });
+        } catch (Throwable ignored) {}
     }
 }

@@ -396,6 +396,66 @@ public final class SocketBridgeServer {
                     res.put("override", ov != null ? ov : JSONObject.NULL);
                     return res.toString();
                 }
+                case "CANVAS_SNIFF": {
+                    String arg = cmdArg.trim().toLowerCase();
+                    if ("on".equals(arg) || "1".equals(arg) || "true".equals(arg)) {
+                        ConnectorHook.setCanvasSniffEnabled(true);
+                    } else if ("off".equals(arg) || "0".equals(arg) || "false".equals(arg)) {
+                        ConnectorHook.setCanvasSniffEnabled(false);
+                    } else if ("clear".equals(arg)) {
+                        ConnectorHook.clearCanvasLogs();
+                    } else if (!arg.isEmpty()) {
+                        return err("usage: CANVAS_SNIFF [on|off|clear]");
+                    }
+                    JSONObject res = new JSONObject();
+                    res.put("status", "ok");
+                    res.put("enabled", ConnectorHook.isCanvasSniffEnabled());
+                    return res.toString();
+                }
+                case "CANVAS_TEXTS": {
+                    String arg = cmdArg.trim().toLowerCase();
+                    if ("clear".equals(arg)) {
+                        ConnectorHook.clearCanvasLogs();
+                    }
+                    JSONObject res = new JSONObject();
+                    res.put("status", "ok");
+                    res.put("enabled", ConnectorHook.isCanvasSniffEnabled());
+                    res.put("texts", ConnectorHook.dumpCanvasLogs());
+                    return res.toString();
+                }
+                case "DEVICE_FAKE": {
+                    String trimmed = cmdArg.trim();
+                    String lower = trimmed.toLowerCase();
+                    DeviceFaker.Profile p;
+                    if (trimmed.isEmpty() || "status".equals(lower)) {
+                        p = DeviceFaker.getActiveProfile(packageName);
+                    } else if ("random".equals(lower) || "on".equals(lower) || "1".equals(lower)) {
+                        p = DeviceFaker.randomize();
+                        ConnectorHook.applySpoofedBuildFields(p);
+                    } else if ("off".equals(lower) || "0".equals(lower)) {
+                        DeviceFaker.setOverride(Boolean.FALSE);
+                        p = DeviceFaker.getActiveProfile(packageName);
+                    } else if ("reset".equals(lower) || "auto".equals(lower)) {
+                        DeviceFaker.setOverride(null);
+                        p = DeviceFaker.getActiveProfile(packageName);
+                    } else if (lower.startsWith("seed ")) {
+                        String seedVal = trimmed.substring(5).trim();
+                        p = DeviceFaker.applySeed(seedVal);
+                        ConnectorHook.applySpoofedBuildFields(p);
+                    } else if (lower.startsWith("set ")) {
+                        String jsonStr = trimmed.substring(4).trim();
+                        p = DeviceFaker.customize(new JSONObject(jsonStr), packageName);
+                        ConnectorHook.applySpoofedBuildFields(p);
+                    } else if (trimmed.startsWith("{")) {
+                        p = DeviceFaker.customize(new JSONObject(trimmed), packageName);
+                        ConnectorHook.applySpoofedBuildFields(p);
+                    } else {
+                        return err("usage: DEVICE_FAKE [random|seed <name>|set <json>|on|off|reset|status]");
+                    }
+                    JSONObject res = p.toJson(DeviceFaker.isEnabled(), DeviceFaker.getOverride());
+                    res.put("status", "ok");
+                    return res.toString();
+                }
                 default:
                     return err("unknown_cmd: " + cmd);
             }

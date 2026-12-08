@@ -21,6 +21,7 @@ public final class ConnectorPrefs {
     public static final String KEY_NO_ANIM = "eso_conn_no_anim";
     public static final String KEY_SSL_UNPIN = "eso_conn_ssl_unpin";
     public static final String KEY_INSTALLER_SPOOF = "eso_conn_installer_spoof";
+    public static final String KEY_DEVICE_FAKE = "eso_conn_device_fake";
 
     private static final long CACHE_TTL_MS = 1500L;
     private static final ConcurrentHashMap<String, long[]> CACHE = new ConcurrentHashMap<>();
