@@ -428,26 +428,26 @@ public final class SocketBridgeServer {
                     String lower = trimmed.toLowerCase();
                     DeviceFaker.Profile p;
                     if (trimmed.isEmpty() || "status".equals(lower)) {
-                        p = DeviceFaker.getActiveProfile(packageName);
+                        p = DeviceFaker.getActiveProfile(sPkgName);
                     } else if ("random".equals(lower) || "on".equals(lower) || "1".equals(lower)) {
                         p = DeviceFaker.randomize();
                         ConnectorHook.applySpoofedBuildFields(p);
                     } else if ("off".equals(lower) || "0".equals(lower)) {
                         DeviceFaker.setOverride(Boolean.FALSE);
-                        p = DeviceFaker.getActiveProfile(packageName);
+                        p = DeviceFaker.getActiveProfile(sPkgName);
                     } else if ("reset".equals(lower) || "auto".equals(lower)) {
                         DeviceFaker.setOverride(null);
-                        p = DeviceFaker.getActiveProfile(packageName);
+                        p = DeviceFaker.getActiveProfile(sPkgName);
                     } else if (lower.startsWith("seed ")) {
                         String seedVal = trimmed.substring(5).trim();
                         p = DeviceFaker.applySeed(seedVal);
                         ConnectorHook.applySpoofedBuildFields(p);
                     } else if (lower.startsWith("set ")) {
                         String jsonStr = trimmed.substring(4).trim();
-                        p = DeviceFaker.customize(new JSONObject(jsonStr), packageName);
+                        p = DeviceFaker.customize(new JSONObject(jsonStr), sPkgName);
                         ConnectorHook.applySpoofedBuildFields(p);
                     } else if (trimmed.startsWith("{")) {
-                        p = DeviceFaker.customize(new JSONObject(trimmed), packageName);
+                        p = DeviceFaker.customize(new JSONObject(trimmed), sPkgName);
                         ConnectorHook.applySpoofedBuildFields(p);
                     } else {
                         return err("usage: DEVICE_FAKE [random|seed <name>|set <json>|on|off|reset|status]");
